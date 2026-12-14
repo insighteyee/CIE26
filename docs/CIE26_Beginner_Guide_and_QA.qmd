@@ -1,0 +1,344 @@
+---
+title: "The Plain-English Survival Guide to CIE26 & Project A"
+subtitle: "A Visual Guide From Zero Background in Mechanics or Machine Learning to Presentation Readiness, RWTH Aachen University, WS 2026/27"
+author:
+  - name: "Study & Presentation Guide"
+    affiliation: "Computational Intelligence in Engineering, CIE26"
+date: today
+format:
+  typst:
+    section-numbering: 1.1.a
+    columns: 1
+    papersize: a4
+    margin:
+      x: 0.78in
+      y: 0.75in
+    fontsize: 11.2pt
+    mainfont: "Libertinus Serif"
+    toc: true
+    toc-depth: 2
+    include-in-header:
+      text: |
+        #set par(leading: 0.70em)
+        #show table: set text(size: 8.8pt)
+        #set table(inset: (x: 5pt, y: 4.5pt))
+        #show heading.where(level: 1): set text(fill: rgb("#236B77"))
+        #show heading.where(level: 2): set text(fill: rgb("#236B77"))
+        #show heading.where(level: 3): set text(fill: rgb("#844438"))
+---
+
+## The Big Picture: What Is This Course Even About?
+
+If you missed the lectures and exercises and feel completely lost, take a deep breath. The core idea of this entire course can be explained in one single sentence: Computational Intelligence in Engineering, or CIE, is about teaching computers using machine learning and artificial intelligence to read sensor measurements from real-world physical systems, such as a walking human or a steel power tower, so they can detect problems and predict physical behavior automatically.
+
+Everything covered so far across both lectures, both coding exercises, and Project A builds up in three simple stages, as shown in @fig-roadmap and @tbl-coursemap. In Stage 1, covering Lecture AI I and Exercise 1, you learn how sensors measure the physical world and how to clean up messy sensor recordings containing missing values, noise, mismatched units, and duplicate columns without accidentally cheating through data leakage. In Stage 2, covering Lecture AI II and Exercise 2, you feed those clean numbers into machine learning models such as Decision Trees, Random Forests, Support Vector Machines, and Neural Networks, and you learn how to measure how well they genuinely perform on brand-new unseen data. In Stage 3, which is Project A, we combine Stages 1 and 2 to build an automated Structural Health Monitoring, or SHM, system for high-voltage steel power transmission towers: Task 1 detects hidden structural damage, Task 2 proves why we cannot pinpoint where the damage is using only 2 sensors, and Task 3 predicts how far the top of the tower moves.
+
+![How Lectures AI I & II, Exercises 1 & 2, and Project A connect into one unified story.](guide_figures/course_big_picture.png){#fig-roadmap width="100%"}
+
+| Course Piece | What You Worked On | Key Takeaway That Shows Up in Project A |
+| :--- | :--- | :--- |
+| Lecture AI I | Sensor physics, filtering, scaling, PCA, data leakage | Never shuffle time-series rows; scale on training data only; build physics-aware features. |
+| Exercise 1 | Walking smartphone sensor via `imu_walk.csv` | Interpolate missing steps; drop duplicate or useless columns; standardize with $z$-scores; filter noise. |
+| Lecture AI II | Perceptrons, MLPs, loss functions, backprop, ROC/Recall | Resolve underfitting before overfitting; missing a failure is far worse than a false alarm. |
+| Exercise 2 | Predicting Melbourne house prices with RF, DT, SVR, and Keras NN | How classical ML knobs like `C`, `epsilon`, `max_depth`, and `n_estimators` compare against Neural Networks using `MSE` and `R²`. |
+| Project A | 8 FEM simulations of steel power transmission poles | Physics ratios beat raw numbers; MLP and RF catch 100% of damaged towers with 0 missed breaks; simple Ridge beats MLP on linear physics. |
+
+: Quick map connecting every part of CIE26 to your Project A presentation. {#tbl-coursemap tbl-colwidths="[16,34,50]"}
+
+---
+
+## Sensors & Cleaning Messy Data: Lecture AI I & Exercise 1
+
+### Sensors: Turning the Physical World into Numbers
+
+A sensor is simply a translator: it takes a physical quantity such as heat, light, sound, motion, or a magnetic field and turns it into an electrical signal that a computer stores as numbers. Because every sensor relies on a different physical principle, each type comes with distinct operational strengths and limitations, summarized in @tbl-sensors.
+
+| Sensor Type | What It Measures | Big Strength | Big Weakness |
+| :--- | :--- | :--- | :--- |
+| Thermal, e.g., thermocouple | Temperature, pressure, humidity | Works at extreme heat above $800^\circ\text{C}$, needs no external power | Tiny voltage signal; sensitive to ambient noise |
+| Optical, e.g., laser or light gate | Distance, displacement, light beam breaks | Very accurate below $0.1\text{ mm}$, long range above $1\text{ m}$ | Expensive; uses continuous power |
+| Acoustic, e.g., ultrasound | Sound and elastic waves in solids or air | Great for finding hidden cracks or vibrations | Noisy; affected by air temperature and humidity |
+| Inertial / IMU | Linear acceleration and rotational speed | Compact, cheap, inside every phone and drone | Accelerometers are jittery; gyroscopes slowly drift over time |
+| Magnetic / compass | Magnetic field direction | Easy way to find compass heading toward North | Ruined by nearby metal or indoor electronics |
+
+: The five engineering sensor families covered in Lecture AI I. {#tbl-sensors tbl-colwidths="[20,24,28,28]"}
+
+#### Multi-Sensor Fusion & IMUs
+
+Because every individual sensor has a blind spot, engineers rarely rely on just one channel. Instead, they combine complementary sensors through multi-sensor fusion. A classic example highlighted in the course is the Inertial Measurement Unit, or IMU, found inside every smartphone and industrial platforms like the Bosch XDK sensor. An IMU combines a 3-axis accelerometer, a 3-axis gyroscope, and a 3-axis magnetometer into one chip. If you try to compute position or orientation purely by mathematically integrating raw acceleration or rotation speed, tiny noise errors pile up forever in a problem called drift. A Kalman filter mathematically fuses all three sensor streams together, using gravity from the accelerometer and heading from the magnetometer to cancel out gyroscope drift while keeping crisp motion tracking.
+
+#### Getting Data Off the Sensor: Communication Trade-Offs
+
+Once a sensor produces numbers, those measurements must reach a computer for analysis or storage, which involves clear hardware trade-offs. Wired cables deliver the highest speed, deterministic timing, and strongest physical security against interference, yet cables are stiff, get in the way of moving robot joints or wearable rigs, and suffer mechanical wear over time. Wireless telemetry using IoT messaging protocols like MQTT or HTTP offers complete spatial freedom for rotating machinery and wearables, though it trades data rate against battery consumption: Wi-Fi, or WLAN, gives the highest bandwidth while draining batteries fastest, classic Bluetooth sits in the middle, and Bluetooth Low Energy, or BLE, uses the least power at the lowest data rate. Finally, local onboard storage on an SD card or embedded flash memory captures high-rate signals without wireless packet drops, yet it prevents real-time monitoring or closed-loop alerts because you can only analyze the data afterward.
+
+### Cleaning Real Sensor Data in Exercise 1: `imu_walk.csv`
+
+Real-world sensor recordings are messy: wireless packets drop out as `NaN`, firmware glitches produce absurd overflow spikes up to $3.4 \times 10^{38}$, channels arrive in mismatched units like volts alongside meters, and separate devices run on unsynchronized clocks. In Exercise 1, students cleaned a simulated human walking recording from `imu_walk.csv` across five progressive steps, illustrated visually below.
+
+#### Step 1: Handling Missing Values
+
+Suppose 5 consecutive time steps are missing from an IMU recording, as shown in the shaded gap of @fig-ex1-missing. You should never delete those rows, because row deletion breaks the uniform time spacing $\Delta t$ and shifts the rest of the timeline left, ruining downstream filters. You should also never fill the gap with the global column average, because replacing a smooth walking oscillation with a flat line injects an unphysical vertical cliff. The right engineering choice is local temporal interpolation, estimating missing points smoothly from neighboring valid samples via $\hat{x}_t \approx (x_{t-1} + x_{t+1})/2$, because physical limbs cannot teleport instantaneously.
+
+![Comparison of missing-value strategies on a walking signal with 5 dropped steps: deleting rows breaks the clock, filling with the mean creates an artificial step cliff, and local linear interpolation preserves smooth physical continuity.](guide_figures/ex1_missing_values.png){#fig-ex1-missing width="100%"}
+
+#### Step 2 & Step 3: Feature Selection and Scaling
+
+Before feeding sensor channels to a model, uninformative and duplicate columns are pruned. In Exercise 1, we dropped `battery_v` because battery voltage barely changes during a walk and has no physical connection to footsteps, and we dropped `ax_additional` and `mean_ax_ay` because they are near-duplicate copies of `ax` with correlation $\rho \approx 0.99$. Removing collinear duplicates stabilizes linear weights and saves compute, with the small trade-off of giving up backup sensor redundancy.
+
+Next, channels must be placed onto a comparable scale. In walking data, vertical acceleration $a_z$ hovers around gravity at $9.81\text{ m/s}^2$, whereas horizontal axes $a_x$ and $a_y$ oscillate around $0$. As illustrated in @fig-ex1-scaling, Min–Max normalization rescales values into $[0, 1]$ via $x' = (x - x_{\min}) / (x_{\max} - x_{\min})$, yet a single sensor glitch spike compresses all normal $a_z$ motion into a flat sliver near zero. Standardization, or $z$-score scaling, is the engineering default because it shifts every column to mean $0$ and standard deviation $1$:
+
+$$z = \frac{x - \mu}{\sigma}$$ {#eq-zscore}
+
+Standardization strips away gravity's static offset automatically and resists isolated outlier spikes far better than Min–Max scaling.
+
+![Visual comparison of raw walking channels containing one sensor spike, Min–Max scaling compressed by the outlier, and Standardization centering both channels cleanly around zero.](guide_figures/ex1_scaling_comparison.png){#fig-ex1-scaling width="100%"}
+
+#### Step 4 & Step 5: Digital Filtering and Adaptive Footstep Detection
+
+Raw inertial recordings mix true walking rhythm with slow sensor drift and fast electrical jitter, shown in @fig-ex1-filter A. A low-pass filter removes fast noise, a high-pass filter removes slow drift or constant gravity, and a band-pass filter isolates the target human gait band between $0.5$ and $6\text{ Hz}$. Standard recursive IIR filters introduce temporal phase shift that delays peaks, whereas forward-backward Butterworth filtering achieves a flat passband with zero phase shift and Savitzky-Golay polynomial smoothing preserves sharp peak heights.
+
+To count footsteps independent of phone orientation, @fig-ex1-filter B shows how Exercise 1 combines all three axes into total magnitude $a_{\text{total}} = \sqrt{a_x^2 + a_y^2 + a_z^2}$, applies band-pass filtering, takes the rectified envelope $|a_{\text{total,filtered}}|$, and flags heel-strike peaks exceeding an adaptive threshold $\text{median} + k \cdot \text{MAD}$ that adjusts automatically to slow walkers and fast runners alike.
+
+![Left: Band-pass filtering strips slow baseline drift and fast electrical jitter to recover clean walking periodicity. Right: Rectified signal envelope with adaptive median-plus-MAD threshold flagging each heel-strike step.](guide_figures/ex1_filtering_and_peaks.png){#fig-ex1-filter width="100%"}
+
+### The #1 Rule of Applied ML: Zero Data Leakage
+
+Data leakage is one of the most important concepts in this course, and professors frequently ask about it during presentations. Imagine studying for a math exam by splitting your data into three completely separate piles. The Training Set is your textbook and homework, where the model adjusts its internal weights. The Validation Set is your practice exam, where you tune model settings like learning rate and decide when to stop training. The Test Set is the real final exam, locked away in a vault until the very end to measure true real-world generalization.
+
+Data leakage happens whenever information from the final exam accidentally sneaks into your textbook during training, as contrasted visually in @fig-leakage. The first trap is shuffling time-series rows before splitting: because the reading at $t = 1.00\text{ s}$ and the reading at $t = 1.04\text{ s}$ are almost identical, random row splitting lets the model memorize neighboring timestamps and cheat, scoring 99.9% on paper while failing on a new person or tower. Always split by whole person, called subject-wise splitting, or by whole simulation run, called run-grouped splitting. The second trap is scaling before splitting: never compute $\mu$ and $\sigma$ across the full dataset; fit `StandardScaler` strictly on Training rows, then reuse that exact $\mu_{\text{train}}$ and $\sigma_{\text{train}}$ to transform Validation and Test.
+
+![Top: Wrong pipeline mixing adjacent time steps across splits and fitting the scaler on all data, causing severe data leakage. Bottom: Leak-free Project A pipeline grouping whole simulation runs and fitting `StandardScaler` strictly on Training data.](guide_figures/data_leakage_infographic.png){#fig-leakage width="100%"}
+
+#### What Is Principal Component Analysis, or PCA?
+
+Suppose you have 15 correlated sensor measurements recording overlapping aspects of the same motion. Principal Component Analysis, or PCA, is an unsupervised linear transformation that computes the covariance matrix $M = X^T X$, applies Singular Value Decomposition, or SVD, and rotates your coordinate axes so the new features are completely uncorrelated and sorted from largest variance to smallest variance. Engineers often discard the smallest components to compress redundant sensor streams. However, as we discovered in Project A, low variance does not automatically mean useless noise; sometimes the tiniest directional movement carries the actual structural crack signature.
+
+---
+
+## Machine Learning & Neural Networks Made Simple: Lecture AI II & Exercise 2
+
+### Supervised Learning: Classification vs. Regression
+
+In Supervised Learning, you give the computer many labeled examples pairing input vectors $X$, called features, with the known right answer $y$, called the label or target. The algorithm's job is to learn a mathematical function $f_\theta(X) \approx y$ that generalizes accurately to brand-new unseen inputs. As illustrated in @fig-cls-reg, supervised learning splits into two primary tasks. Classification predicts a discrete category by drawing a boundary separating classes, such as `0 = Healthy Tower` versus `1 = Damaged Tower` in Project A Task 1. Regression predicts a continuous numerical quantity by fitting a line or surface through observed data points, such as a house price of `€450,000` in Exercise 2 or a top-tower displacement of `0.090 m` in Project A Task 3.
+
+![Visual contrast between the two supervised learning tasks. Left: Classification separates discrete health categories with a decision boundary. Right: Regression fits a continuous function minimizing vertical prediction errors.](guide_figures/classification_vs_regression.png){#fig-cls-reg width="100%"}
+
+### Meet the 6 Models Used in Exercise 2 & Project A
+
+You do not need to derive these algorithms from scratch during a presentation. You only need to visualize how each model thinks and know what its main tuning knobs, called hyperparameters, control. @fig-six-models gives a visual intuition for all six model families, paired with the concise reference summary in @tbl-models.
+
+![Visual guide to all 6 machine learning model families used across Exercise 2 and Project A, highlighting their decision geometry and key hyperparameters.](guide_figures/six_models_infographic.png){#fig-six-models width="100%"}
+
+| Model Family | Plain-English Intuition | Important Hyperparameters | Where Used |
+| :--- | :--- | :--- | :--- |
+| Linear / Ridge Regression | Draws the single best straight line or flat plane through data. Ridge adds a gentle penalty $\alpha$ to keep weights small. | $\alpha$, regularization strength: too big flattens the line and underfits. | Project A Task 3, Winner |
+| Logistic Regression | Draws a straight boundary to separate classes, then passes the distance through a Sigmoid S-curve to output a `0%–100%` probability. | `C`, inverse regularization: small `C` penalizes hard and underfits; large `C` fits freely. | Project A Task 1 |
+| Decision Tree | A flowchart of Yes/No questions like `Is twist < 0? → Damaged`. Easy to read, though deep trees memorize noise. | `max_depth`, the maximum levels of questions allowed. | Exercise 2, Houses |
+| Random Forest | Builds a committee of 100 to 200 Decision Trees on random slices of data and averages their votes. Robust and reports feature importance. | `n_estimators` for tree count and `max_depth` for tree depth. Flagged as presentation question in Ex 2. | Exercise 2 & Project A Tasks 1, 3 |
+| Support Vector Machine, SVM / SVR | Finds the widest possible street, or margin, separating two classes. With an RBF kernel, it curves around nonlinear patterns. | `C` trades a wide forgiving street for a narrow strict one; `epsilon` in SVR sets the no-penalty error tube width. Flagged in Ex 2. | Exercise 2 & Project A Task 1 |
+| Neural Network, MLP / FFNN | Stacks layers of interconnected artificial neurons, each doing a weighted sum plus nonlinear ReLU bend, to approximate any smooth pattern per the Universal Approximation Theorem. | Layer sizes such as 32 then 16, learning rate `lr`, L2 decay `l2_reg`, `batch_size`, and epochs. | Exercise 2 & Project A Tasks 1, 3 |
+
+: Plain-English guide to every Machine Learning model in CIE26. {#tbl-models tbl-colwidths="[16,32,33,19]"}
+
+### How a Neural Network Actually Learns
+
+In 1958, Frank Rosenblatt invented the Perceptron, a single artificial neuron illustrated in @fig-neuron. Each neuron multiplies its inputs $x_i$ by internal weights $w_i$, adds a scalar bias $b$, and passes that weighted sum through an activation function to produce an output $\hat{y}$. In 1969, Marvin Minsky and Seymour Papert proved that a single neuron can only draw one straight dividing line, so it fails completely on tangled problems like XOR where the right answer flips depending on combinations of two inputs. The breakthrough in 1986 was stacking many neurons into hidden layers, creating a Multilayer Perceptron, or MLP, equipped with smooth nonlinear bends. Three activation functions appear throughout this course: ReLU, written $\max(0, z)$, keeps positive numbers and zeroes out negatives for fast hidden layers; Sigmoid, written $\frac{1}{1+e^{-z}}$, squishes any number between 0 and 1 for binary classification probabilities; and Linear activation, written $f(z) = z$, applies no squishing so the output layer can predict continuous displacements in meters.
+
+![Inside one artificial neuron: input features are multiplied by weights, summed with a bias, and passed through a nonlinear activation function to produce a prediction.](guide_figures/fig_single_neuron.png){#fig-neuron width="88%"}
+
+#### Training Is Walking Downhill on a Loss Mountain
+
+To discover the best weights $w$ and biases $b$, neural network training works like walking blindfolded downhill on a foggy mountain toward the lowest valley. First, a smooth Loss Function $\mathcal{L}$ measures how wrong the current predictions are: Binary Cross-Entropy, or BCE, is used for binary classification because it heavily penalizes confident wrong guesses, while Mean Squared Error, or MSE, is used for regression by averaging $(\text{true} - \text{predicted})^2$. Second, Backpropagation applies the multivariable chain rule of calculus to send error signals backward from output to input, computing the exact downhill slope, or gradient, for every weight in the network. Third, an Optimizer such as Stochastic Gradient Descent or Adam takes a step opposite the gradient. The learning rate `lr` controls step size: too small makes training crawl forever, while too large causes updates to overshoot and bounce wildly across the valley. Instead of averaging over the whole dataset before taking one slow step or updating on a single noisy sample, mini-batch gradient descent updates weights after small batches of 16 or 32 samples, and Adam automatically adapts step sizes using momentum and squared-gradient tracking.
+
+### Underfitting vs. Overfitting & The Golden Training Rule
+
+Watching how a model fits data and comparing training loss against validation loss over successive epochs reveals immediately whether the model is healthy, as shown in @fig-under-over. Underfitting, or high bias, occurs when the model is too simple to capture the true physical trend, leaving both training error and validation error high like the flat straight line on the left. You fix underfitting by adding hidden neurons or layers, training longer, reducing regularization, or engineering stronger features. A balanced good fit in the middle captures the underlying curve cleanly with low training and low validation error. Overfitting, or high variance, occurs on the right when excessive capacity causes the model to wiggle through every noisy training point so training error nears zero while validation error climbs sharply. You fix overfitting with Early Stopping to halt training once validation loss stops improving, L2 regularization to keep weights small, a smaller network, or more training data.
+
+![Visual comparison of Underfitting on the left, a balanced Good Fit in the center, and Overfitting memorizing random noise on the right.](guide_figures/fig_underfit_overfit.png){#fig-under-over width="100%"}
+
+Lecture AI II establishes one golden rule for training every model: first resolve underfitting, and only then resolve overfitting. Always verify that your architecture actually has enough capacity to drive training loss close to zero before adding regularization or early stopping; if a model cannot even fit the training data, penalizing its weights only makes performance worse.
+
+### Grading a Classifier: Why Accuracy Alone Can Lie
+
+Raw classification accuracy can be dangerously misleading whenever classes are imbalanced or mistakes carry unequal real-world consequences. In the classic Lecture AI II breast cancer recurrence example covering 286 patients, 201 did not recur and 85 did recur. A lazy model that predicts healthy for every single patient achieves 70.3% accuracy while failing to catch a single sick patient. Engineers therefore evaluate classifiers using the 2×2 Confusion Matrix shown in @tbl-cm-explain.
+
+| Reality \\ Model Prediction | Model Predicts Damaged: 1 | Model Predicts Healthy: 0 |
+| :--- | :--- | :--- |
+| Actually Damaged: 1 | True Positive, TP: Caught the crack | False Negative, FN: Missed break, catastrophic |
+| Actually Healthy: 0 | False Positive, FP: False alarm, send inspector | True Negative, TN: Correctly cleared |
+
+: The 2×2 Confusion Matrix for Structural Health Monitoring. {#tbl-cm-explain tbl-colwidths="[28,36,36]"}
+
+From these four outcomes we compute three core diagnostic scores. Precision, defined as $\frac{\text{TP}}{\text{TP} + \text{FP}}$, answers how often an alarm corresponds to genuine damage, penalizing false alarms. Recall, or sensitivity, defined as $\frac{\text{TP}}{\text{TP} + \text{FN}}$, answers what percentage of truly damaged structures we caught; achieving 0 False Negatives is mathematically identical to 100% Recall. The $F_1$-Score combines Precision and Recall into a single harmonic mean where $1.0$ is perfect.
+
+Because binary classifiers output a continuous probability such as `0.38`, converting that number into a final decision requires choosing a threshold $\tau$. By default we cut at `0.50`, yet in safety-critical infrastructure a False Negative risks catastrophic tower collapse while a False Positive only costs a routine inspection. We therefore calibrate $\tau$ downward on the validation set to guarantee 100% Recall and 0 False Negatives. To evaluate ranking quality across every possible threshold $\tau$ from `1.0` down to `0.0`, engineers plot the Receiver Operating Characteristic, or ROC, curve of True Positive Rate against False Positive Rate and report the Area Under the Curve, or AUC, where `1.0` means perfect separation and `0.5` equals random coin flipping.
+
+### Quick Summary of Exercise 2: Melbourne House Prices
+
+In Exercise 2, students predicted continuous house prices from `MELBOURNE_HOUSE_PRICES_LESS.csv`. Text categories were converted into binary indicator columns via one-hot encoding with `pd.get_dummies(drop_first=True)`, numerical values were rescaled with `MinMaxScaler`, and data was split 80/20 to benchmark a Decision Tree, Random Forest, Support Vector Regressor, and a TensorFlow/Keras feedforward neural network. Models were graded using Mean Squared Error, where lower is better, and $R^2$, where `1.0` means 100% of price variance is explained and `0.0` is no better than guessing the mean. Random Forest achieved the lowest MSE. One subtle presentation detail worth noting is that the Exercise 2 notebook fitted `MinMaxScaler` on the full table before calling `train_test_split`, which is a mild data-leakage shortcut that we deliberately eliminated in Project A.
+
+---
+
+## Structural Mechanics & SHM in 5 Minutes: Project A Background
+
+You do not need a civil or mechanical engineering degree to answer Project A questions confidently. Only five straightforward physical ideas underpin the entire project, summarized visually in @fig-mechanics.
+
+![Left: Rytter's 4-level hierarchy of Structural Health Monitoring and how Project A maps onto Levels 1 and 2. Right: Core solid mechanics quantities for an elastic bar, tower dynamics, and the three measured displacement axes.](guide_figures/mechanics_shm_visual.png){#fig-mechanics width="100%"}
+
+### What Is Structural Health Monitoring?
+
+Just as your nervous system warns your brain when you sprain an ankle, Structural Health Monitoring equips bridges, aircraft, and power transmission towers with embedded sensor networks and diagnostic software so they can autonomously distinguish healthy operation from structural damage. Engineers organize SHM capabilities into four progressive tiers known as Rytter's Hierarchy from 1993, shown in @fig-mechanics A. Level 1, Detection, determines globally whether a defect exists anywhere on the structure, which is solved in Project A Task 1. Level 2, Localization, identifies the approximate physical location of the defect, which we prove is impossible with only 2 sensors in Project A Task 2. Level 3, Assessment, quantifies crack severity or stiffness loss, and Level 4, Life Prediction, estimates remaining safe service life. Global monitoring tracks whole-structure responses for rapid Level 1 screening, whereas local monitoring inspects specific bars using dense strain sensors to locate cracks.
+
+### Displacement, Stress, Strain & Hooke's Law
+
+When wind or a cable pulls sideways on a steel transmission pole, every joint shifts slightly away from its resting position. That shift, measured in meters, is called displacement $u$ and is recorded along three perpendicular axes: $U_1$ along the $X$-axis is the main sideways bend up to roughly 18 cm, $U_2$ along the $Y$-axis is the tiny front-to-back out-of-plane twist under 1 mm that holds the decisive clue for damage detection, and $U_3$ along the $Z$-axis is vertical motion from gravity and cross-arm tilting. Combining all three gives the total 3D Euclidean displacement magnitude $\|u\| = \sqrt{U_1^2 + U_2^2 + U_3^2}$.
+
+As shown in @fig-mechanics B, pulling on a straight steel bar of length $L$ and area $A$ with force $F$ induces internal stress $\sigma = F/A$ and relative stretch called strain $\varepsilon = du/dx$. Within elastic limits, steel obeys Hooke's Law, $\sigma = E \varepsilon$, giving tip deflection $u(L) = FL/EA$. Scaled up to an entire 3D lattice tower, static equilibrium takes the linear matrix form $K u = F$, where $K$ is global stiffness. Because $K u = F$ is linear, doubling the external push $F$ from $1\text{ MN}$ to $2\text{ MN}$ doubles displacement $u$.
+
+### Dynamic Equation of Motion & The Finite Element Method
+
+When external forces vary over time as $F(t)$, Newton's second law for a vibrating 3D structure becomes the elastodynamic equation of motion:
+
+$$M \ddot{u}(t) + C \dot{u}(t) + K u(t) = F(t)$$ {#eq-eom}
+
+This equation adds three physical pushbacks resisting the external load $F(t)$: mass or inertia $M\ddot{u}$, friction or damping $C\dot{u}$, and elastic stiffness $Ku$. Whenever a steel truss member cracks or weakens, stiffness $K$ drops slightly, causing the tower to bend slightly further and twist asymmetrically. Because a 17-meter lattice pole contains hundreds of interconnected struts that cannot be solved by hand, the Finite Element Method, or FEM, in software like Abaqus breaks the structure into small bars called elements joined at discrete nodes and solves force balance numerically. All data in Project A comes from 8 deterministic, completely noise-free Abaqus FEM simulations.
+
+---
+
+## Everything About Project A: What We Built & Why It Works
+
+### The Setup & The 8 Simulations
+
+Project A provides 8 Abaqus `.rpt` simulation files spanning every combination of 2 health states, 2 tower heights, and 2 push forces, illustrated in @fig-towers. Half of the simulations represent a healthy stainless-steel tower labeled `class 0`, and half represent an imperfect damaged tower with a weakened or broken truss member labeled `class 1`. The dataset spans two distinct lattice geometries: a Long tower standing `17.0 m` tall with 3 cross-arm tiers, and a Short tower standing `15.5 m` tall with 2 cross-arm tiers, both rigidly fixed at four corner base supports and carrying distributed gravity weight. Each tower is pushed sideways at the upper cross-arm tip by a cyclic concentrated force peaking at either `1 MN` or `2 MN`, where 1 meganewton is roughly the weight of 100 metric tons. Across 4 seconds and 101 uniform time steps spaced at $\Delta t = 0.04\text{ s}$, the load ramps to a positive $+X$ peak at $t = 1\text{ s}$, crosses zero at $t = 2\text{ s}$, pulls to a negative $-X$ peak at $t = 3\text{ s}$, and returns to zero at $t = 4\text{ s}$. Only 2 physical nodes are recorded on the entire tower: the top pinnacle `top` and the cross-arm loading tip `arm`, supplying $U_1, U_2, U_3$, and $\|U\|$ at each node for 8 raw features total.
+
+::: {#fig-towers layout-ncol=2}
+![Long tower: 17.0 m tall with 3 cross-arm tiers.](guide_figures/LongStructure_17m.png){#fig-long-g width="86%"}
+
+![Short tower: 15.5 m tall with 2 cross-arm tiers.](guide_figures/ShortStructure_15.5m.png){#fig-short-g width="86%"}
+
+The two 3D stainless-steel lattice power towers simulated in Project A, fixed at 4 base corners and loaded by gravity plus a lateral force on the upper cross-arm.
+:::
+
+### Four Smart Engineering Decisions We Made in Preprocessing
+
+Before training a single model, we audited the raw `.rpt` files and implemented four engineering safeguards that proved decisive for generalization.
+
+First, we caught a real inconsistency in the raw dataset and built automatic physics-based node canonicalization. Although the lecture slides listed Node `332` as the tower top and Node `359` as the loading point, Node `332` does not exist anywhere in the actual `.rpt` files: mesh node IDs change across runs between `83/156`, `359/333`, and `257/231`, and the column order reverses between Long and Short files. Rather than hard-coding brittle node IDs, our ingestion script identifies `top` and `arm` automatically from cantilever bending physics: the cantilevered cross-arm tilts vertically with $\lvert U_3\rvert/\lvert U_1\rvert \approx 0.48$, whereas the centerline pinnacle barely moves vertically with $\lvert U_3\rvert/\lvert U_1\rvert < 0.01$.
+
+Second, we applied temporal masking and safe ratio stabilization. At $t = 0.0\text{ s}$, no load has been applied and every displacement equals zero identically. Masking out $t = 0$ leaves 100 active time steps per run and 800 total rows. At the lateral load reversals $t = 2.0\text{ s}$ and $t = 4.0\text{ s}$, sideways motion $U_1$ passes through zero while small gravity offsets persist; clamping signed denominators at a physical floor of $10^{-4}\text{ m}$ prevents division-by-zero spikes without throwing away reversal dynamics.
+
+Third, we enforced strict run-grouped partitioning with zero data leakage, matching the bottom workflow of @fig-leakage. Because there are only 4 runs per class, placing at least 1 healthy and 1 damaged run into Validation and Test mathematically forces a 4 Train, 2 Val, and 2 Test partition of 400, 200, and 200 rows, or 50%, 25%, and 25%, rather than 70/15/15. `StandardScaler` is fitted exclusively on Training rows, and internal Platt probability calibration inside SVM uses run-grouped `StratifiedGroupKFold(2)` to prevent hidden fold leakage.
+
+Fourth, we engineered physics-informed dimensionless invariants to overcome severe load confounding. As @fig-raw-confound shows directly on the Long tower, doubling the applied load from `1 MN` to `2 MN` increases sideways deflection by +100%, whereas structural damage softens lateral stiffness by only ~3.9%. Consequently, a completely healthy tower pushed with 2 MN bends nearly twice as far at `18.00 cm` as a damaged tower pushed with 1 MN at `9.40 cm`, making raw deflection amplitudes useless for separating damage from load.
+
+![Verified peak sideways bending of the Long tower: doubling external force adds +100% deflection while structural damage adds only +3.9%, making raw amplitudes heavily confounded by load.](guide_figures/fig_raw_bending_confounding.png){#fig-raw-confound width="84%"}
+
+Dividing one displacement component by another cancels the unknown external force $F$ cleanly. We constructed 11 Pure Dimensionless Invariants, led by the compliance ratio $\kappa = \|U^{\text{top}}\| / \|U^{\text{arm}}\|$ and the out-of-plane twist ratio $\gamma_{\text{top}} = U_2^{\text{top}} / U_1^{\text{top}}$. This twist ratio revealed the core physical discovery behind Task 1, confirmed visually in @fig-u2-guide. When you push a healthy symmetric tower sideways along $+X$, the top pinnacle drifts slightly in $+Y$, producing a positive ratio $\gamma_{\text{top}} = U_2/U_1 > 0$. When a truss member is damaged, asymmetric stiffness loss causes the tower to twist the exact opposite way in $-Y$, inverting the ratio negative so $\gamma_{\text{top}} < 0$. Because this sign flip depends only on the dimensionless ratio $U_2/U_1$, it cleanly separates healthy and damaged structures at 1 MN, at 2 MN, and across both tower heights.
+
+![How to read this plot: Left & Center show Random Forest confirming that out-of-plane twist, `gamma_top` and `top_U2`, is by far the top clue for detecting damage. Right shows healthy runs sitting above zero and damaged runs sitting below zero, except in the tiny shaded zero-crossing zone at `t = 1.92–1.96 s` where gravity briefly dips healthy curves below zero, explaining our only 1–2 False Positives.](guide_figures/feature_importance_and_u2_physics.png){#fig-u2-guide width="100%"}
+
+### Task 1 Results: Global Anomaly Detection
+
+We benchmarked five supervised classifiers on the leak-free split, tuned hyperparameters on the Validation set, and calibrated safety-first decision thresholds $\tau$ enforcing 0 False Negatives. As summarized in @tbl-t1-simple and @fig-cm-guide, every single model achieved 100% Recall with zero missed breaks on the unseen test runs. Our validation-tuned `(32, 16)` ReLU MLP achieved 99.5% test accuracy with an $F_1$-score of `0.9950`, `ROC-AUC = 0.9982`, and only 1 single False Positive across 200 unseen test steps, while Random Forest reached 99.0% accuracy on the full 15-feature set and 99.5% accuracy with `ROC-AUC = 1.0000` on the 11 pure dimensionless invariants. @fig-loss-guide verifies that both training and validation BCE curves dropped smoothly near zero before early stopping halted training cleanly at epoch 112.
+
+| Model | Test Accuracy | Recall | $F_1$ Score | ROC-AUC | Missed Breaks $FN$ / False Alarms $FP$ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Logistic Regression | 84.5%; 96.0% on Pure 11 | 100.0% | 0.8658 | 1.0000 | 0 / 31 |
+| Linear SVM | 50.0%; 71.5% on Pure 11 | 100.0% | 0.6667 | 0.9999 | 0 / 100 |
+| RBF SVM | 99.0% | 100.0% | 0.9901 | 0.9900 | 0 / 2 |
+| Random Forest | 99.0%; 99.5% on Pure 11 | 100.0% | 0.9901 | 1.0000 | 0 / 2 |
+| Tuned MLP Neural Net | 99.5% | 100.0% | 0.9950 | 0.9982 | 0 / 1 |
+
+: Task 1 headline test results on the Full 15 invariants, with Pure 11 highlights noted. Every model achieved 0 missed breaks. {#tbl-t1-simple tbl-colwidths="[22,22,12,11,11,22]"}
+
+![How to read the Confusion Matrices: Look at the bottom-left box for False Negatives, or missed damage; it is 0 across all 5 models. Our tuned MLP got 99 out of 100 healthy steps right and 100 out of 100 damaged steps right, with only 1 single false alarm at `t = 1.96 s`.](guide_figures/classification_confusion_matrices.png){#fig-cm-guide width="100%"}
+
+![How to read the MLP Loss Curves: Both training loss in teal and validation loss in terracotta drop smoothly close to 0.00, proving no underfitting, and early stopping halts training at the dashed line around epoch 112 for Invariants right when validation loss flattens out, preventing overfitting.](guide_figures/mlp_loss_curves.png){#fig-loss-guide width="90%"}
+
+#### Three Key Insights From Task 1 Ablations & Stress Tests
+
+Beyond the main split, our feature ablations and cross-condition stress tests in @fig-robust-guide uncovered three crucial engineering lessons. First, Pure 11 dimensionless invariants dramatically outperform raw channels on unseen tower geometries. On the single primary split, a Raw Neural Net scored 100% accuracy because a 2-layer ReLU network can learn the multiplicative XOR sign rule $\text{sign}(U_1 \cdot U_2)$ directly. Yet under our harsh Leave-One-Geometry-Out, or LOGO, stress test where models train strictly on Long towers and test on completely unseen Short towers and vice versa, Raw MLP fell to 70.5% accuracy, and keeping the 4 load-scaled `delta_U` columns crashed MLP recall down to 48.25% because absolute deflection differences shift by roughly 65% between tower heights. Restricting inputs strictly to the 11 Pure Dimensionless Invariants lifted unseen-tower MLP Recall back up to 98.25% with `AUC = 0.9942` and achieved 99.62% accuracy with `AUC = 1.0000` across 4-fold Leave-One-Pair-Out cross-validation.
+
+Second, unsupervised 5-component PCA actually hurt nonlinear classifiers, dropping Random Forest and MLP down to 50% to 65% accuracy. Because PCA maximizes total raw variance without seeing class labels, it kept the giant 18 cm sideways wind sway $U_1$ and accidentally discarded the tiny 0.1 mm out-of-plane twist $U_2$ that carries the damage signal. Third, inspecting exact error timestamps showed that every nonlinear False Positive occurred in the narrow window `t = 1.92–1.96 s`, right before the sideways push crossed zero, where steady gravity briefly dipped healthy $\gamma_{\text{top}}$ slightly negative in the right panel of @fig-u2-guide.
+
+![Cross-Condition Stress Test comparing Raw 8 in teal, Pure Invariants 11 in terracotta, and Full Invariants 15 in olive under unseen loads LOLO, unseen tower heights LOGO, and 4-fold cross-validation LOPO. Pure 11 dimensionless ratios in terracotta win consistently.](guide_figures/cross_condition_robustness.png){#fig-robust-guide width="100%"}
+
+### Task 2: Defect Localization & Why Pinpointing Damage Is Impossible
+
+The assignment explicitly states that if certain tasks are fundamentally difficult to solve with the given dataset, we must explain why. Task 2, which corresponds to Level 2 SHM defect localization, is strictly unsolvable on the provided dataset for four independent reasons, illustrated visually in @fig-task2.
+
+![Why Task 2 is mathematically unsolvable: two completely different broken braces in different regions of the tower produce identical displacements at the only 2 monitored sensor nodes.](guide_figures/task2_underobservability.png){#fig-task2 width="100%"}
+
+First, before physics even enters, the dataset contains zero spatial ground-truth labels: folders only label entire runs as `healthy` or `damaged`, with no defect coordinates, bar IDs, or elevation zones anywhere to train or evaluate against. Second, the observation operator is severely rank-deficient: hundreds of structural degrees of freedom with $N_{\text{dof}} \gg 6$ are observed through only 2 discrete nodes giving 6 channels, so $\operatorname{rank}(C) \le 6 \ll N_{\text{dof}}$. In everyday terms, this is like trying to identify which exact bone in a skeleton is cracked by watching only the motion of a person's forehead and right hand. Third, the inverse stiffness problem is mathematically non-unique because distinct broken braces near the base or loosened joints higher up produce identical 3.9% extra sway at the top pinnacle. Fourth, two global nodes provide no local spatial strain gradients, and global compliance $\bar{\kappa}$ even overlaps across loads within $\Delta\kappa = 8.2 \times 10^{-5}$ between healthy 2 MN and damaged 1 MN runs. Real Level 2 SHM requires spatially distributed local sensing, such as strain gauge arrays, multiplexed Fiber Bragg Grating optical fibers, multi-elevation accelerometers for mode-shape curvatures, or camera-based Digital Image Correlation, triggered hierarchically once a low-cost 2-sensor Level 1 system raises an alert.
+
+### Task 3: Top-Node Displacement Prediction
+
+In Task 3, we predict the primary lateral top-node displacement `top_U1` at target time $t^*$ from a 9-feature input vector combining 5 historical autoregressive lags and 4 concurrent cross-arm readings, called `Combined_9`, over the exact same leak-free run-grouped split. We benchmark Ridge Regression, Random Forest Regressor, and a tuned MLP Regressor against two parameter-free physical baselines: Naive Persistence predicting the previous step $y(t-1)$ and 2-Step Straight-Line Extrapolation predicting $2y(t-1) - y(t-2)$, summarized in @tbl-t3-simple and @fig-reg-guide.
+
+| Model | Test RMSE | $R^2$ Score | Verdict |
+| :--- | :---: | :---: | :--- |
+| Naive Baseline: same as last step | `3.63 mm` | 0.9954 | Too slow when the tower moves fast |
+| 2-Step Straight-Line Extrapolation | `1.05 mm` | 0.9996 | Tough baseline to beat |
+| Ridge Regression, $\alpha = 10^{-6}$ | `0.61 mm` | 0.9999 | Clear winner; beats every baseline and ML model |
+| Random Forest Regressor | `1.48 mm` | 0.9992 | Worse than simple straight-line extrapolation |
+| Tuned MLP Regressor | `2.61 mm`; Val `0.61 mm` | 0.9976 | Overfitted the Long validation tower's slope |
+
+: Task 3 top-node lateral displacement `top_U1` prediction results. Lower RMSE in millimeters is better. {#tbl-t3-simple tbl-colwidths="[33,24,12,31]"}
+
+![How to read the Task 3 plot: Left shows Ridge Regression has by far the smallest error at `0.61 mm`. Right shows the parity plot of predicted versus true displacement, where every Ridge dot sits straight on the dashed $y = \hat{y}$ diagonal line.](guide_figures/regression_benchmark.png){#fig-reg-guide width="100%"}
+
+Why did simple linear Ridge Regression beat the fancy Neural Network so decisively in Task 3? Stainless steel in the elastic regime obeys linear Hooke's Law, $Ku = F$, meaning the physical relationship between cross-arm displacement and top-node displacement is inherently linear. Our tuned MLP actually reached `0.61 mm` RMSE on the Validation set, matching Ridge and proving that underfitting was completely resolved. However, the Validation split contained only Long towers while the Test split contained only Short towers. The MLP's piecewise-linear ReLU bends overfitted the Long validation tower's exact stiffness slope and degraded to `2.61 mm` on the Short test tower, while Random Forest suffered piecewise-constant tree stair-stepping near displacement peaks. The engineering takeaway is clear: match model complexity to the governing physics.
+
+---
+
+## Presentation Q&A Survival Kit: Ready-to-Speak Answers
+
+### The 5 Official Course Questions From Slide 30
+
+The professors explicitly listed five learning objectives on Slide 30 of `ProjectA-Introduction.pdf` that you should be prepared to discuss at the end of Project A. Below are concise, natural answers you can speak directly during Q&A.
+
+What is training a supervised learning model mathematically? Mathematically, it is an optimization problem called Regularized Empirical Risk Minimization. We choose a smooth, differentiable loss function, specifically Binary Cross-Entropy for classification or Mean Squared Error for regression, add a regularization penalty so weights do not grow uncontrolled, and search for the parameter vector $\theta$ that minimizes average error across the training set. For Ridge Regression, Logistic Regression, and SVMs, this objective is convex with one unique global minimum; for Neural Networks, it is non-convex, so we compute gradients via backpropagation and walk downhill iteratively using Adam.
+
+What preprocessing steps were required in Project A? Four essential steps were required: first, automatically matching the `top` and `arm` nodes from their vertical-to-lateral bending ratio because mesh node IDs changed across files; second, masking out the trivial zero-movement step at $t = 0$ and clamping tiny denominators near load reversals; third, engineering 11 pure dimensionless physics ratios like $\kappa$ and $\gamma = U_2/U_1$ so load magnitude cancels out; and fourth, splitting strictly by whole simulation runs with `StandardScaler` fitted only on training data to guarantee zero data leakage.
+
+How can we evaluate a trained model properly? First, never trust training accuracy; evaluate strictly on unseen validation and test runs, and inspect smoothed loss curves to confirm underfitting is resolved before addressing overfitting. Second, align metrics with engineering risk: in Task 1, missing structural damage is catastrophic, so we rely on Confusion Matrices, ROC-AUC, and validation-calibrated Recall enforcing 100% Recall and 0 False Negatives. In Task 3, we report RMSE in physical millimeters and $R^2$ against simple parameter-free baselines like 2-step linear extrapolation. Finally, we run Leave-One-Load-Out and Leave-One-Geometry-Out stress tests to uncover domain-shift failures.
+
+Does feature engineering affect the results? Massively, and in ways that depend on both model class and domain shift. On raw displacements, linear classifiers fail completely at 50% accuracy because doubling the load bends a healthy tower more than a damaged tower under 1 MN. Switching to our 11 pure dimensionless ratios jumps Logistic Regression to 96% test accuracy and lifts unseen-tower LOGO MLP Recall from 48.25% with load-scaled features all the way to 98.25% with AUC `0.9942`. By contrast, unsupervised 5-component PCA actually hurt nonlinear models down to 50% to 65% accuracy because it maximized primary wind-sway variance and discarded the tiny out-of-plane damage twist.
+
+How do hyperparameters affect training and resulting performance? Hyperparameters govern the balance between underfitting and overfitting. Too little capacity like a single 16-unit hidden layer or excessive regularization like `l2 = 1e-2` or small SVM `C = 0.1` causes underfitting, whereas widening to 64 and 32 units or setting zero regularization memorizes the 4 training runs and worsens validation loss. Learning rate controls convergence speed and stability: `3e-3` converged cleanly to validation BCE `0.0106` in 112 epochs, whereas `3e-4` stalled at the epoch cap and `1e-2` oscillated and triggered early stopping prematurely at epoch 33. In Task 3, minimal Ridge penalty $\alpha = 10^{-6}$ preserved exact Hooke's law accuracy at `0.61 mm`, while large $\alpha$ biased the linear slope.
+
+### Top 10 Tough Follow-Up Questions Professors Love to Ask
+
+First, what are `C` and `epsilon` in SVM and SVR, and what are `n_estimators` and `max_depth` in Random Forest? Note that this exact code block was flagged as asked in the final presentation in Exercise 2. In SVM, `C` controls the trade-off between a wide, forgiving margin at small `C` that tolerates some misclassifications and risks underfitting versus strictly fitting every training point at large `C` with a narrow margin that risks overfitting. In Support Vector Regression, `epsilon` defines the width $\varepsilon$ of the insensitive tube around the regression curve where small errors incur zero loss penalty. In Random Forest, `n_estimators` sets how many decision trees vote in the ensemble, smoothing predictions with diminishing returns past 100 to 200 trees, while `max_depth` caps how deep each tree may branch so shallow trees avoid underfitting and overly deep trees do not memorize noise.
+
+Second, why couldn't you use a 70% / 15% / 15% split in Project A? Because the dataset contains only 4 simulation runs per class, or 8 runs total. To avoid time-series data leakage, splits must occur at the whole-run level, and both Validation and Test need at least 1 healthy run and 1 damaged run. That constraint mathematically forces 4 Train, 2 Val, and 2 Test runs, or 50% / 25% / 25%. We compensated for the small run count by also running 4-fold Leave-One-Pair-Out cross-validation so every single run was evaluated unseen.
+
+Third, why did Raw MLP score 100% on the primary test split if raw features are supposed to be problematic? Because `top_U2` flips sign when damaged and also flips sign when the cyclic lateral push switches from $+X$ to $-X$. Separating healthy and damaged towers from raw `U1` and `U2` is therefore an XOR pattern governed by $\text{sign}(U_1 \cdot U_2)$: linear models fail completely, whereas a 2-layer ReLU MLP can approximate XOR directly. However, when tested on a completely unseen tower height under LOGO, Raw MLP dropped to 70.5% accuracy, proving our Pure 11 dimensionless invariants at 92.6% accuracy and 98.25% Recall generalize far better across geometries.
+
+Fourth, why is achieving 0 False Negatives more important than maximizing raw Accuracy? Because mistake costs are highly asymmetric in structural safety. A False Positive simply sends an engineer to inspect a healthy tower at modest cost. A False Negative leaves a cracked high-voltage transmission pole in service until high wind or ice causes catastrophic collapse and power outages. That is why we calibrate decision threshold $\tau$ on validation probabilities to guarantee 100% Recall.
+
+Fifth, why did the tuned MLP still produce 1 False Positive at `t = 1.96 s`? Right before the load reversal at $t = 2.0\text{ s}$, lateral displacement $U_1$ approaches zero while static gravity maintains a tiny negative offset in $U_2$, briefly pulling healthy $\gamma_{\text{top}}$ slightly negative for two steps from `1.92 s` to `1.96 s`. In real operational deployment, requiring an anomaly alarm to persist across 3 or more consecutive time steps would eliminate even that lone false alarm.
+
+Sixth, why did you choose `StandardScaler` over `MinMaxScaler`? `MinMaxScaler` relies exclusively on the single minimum and maximum value, so one outlier spike crushes all normal measurements into a narrow sliver. `StandardScaler`, using $z = (x - \mu)/\sigma$, incorporates the entire sample distribution's mean and spread, making it the standard choice for engineering sensor streams, and we fitted it strictly on `X_train` to prevent leakage.
+
+Seventh, why didn't you apply a Butterworth low-pass filter in Project A like you did in Exercise 1? Exercise 1 analyzed noisy walking sensor telemetry from an IMU, whereas Project A's `.rpt` files come from deterministic Abaqus FEM simulations containing zero sensor noise. Filtering already noise-free simulation curves would only smear clean load-reversal transients unnecessarily.
+
+Eighth, what is the difference between a Loss Function and a Performance Metric? A Loss Function such as Binary Cross-Entropy or Mean Squared Error must be continuous and differentiable so backpropagation can calculate smooth gradients during optimization. A Performance Metric such as Accuracy, Recall, $F_1$-Score, or a Confusion Matrix measures operational engineering quality, often using hard threshold steps whose derivative is zero, so you cannot train directly on it.
+
+Ninth, if you had to solve Task 2 Defect Localization in real life, how would you redesign the system? First, you would generate labeled simulations or physical tests spanning many known defect locations and elevations to create spatial ground-truth targets. Second, you would deploy spatially distributed local sensors, such as strain gauge grids along corner legs and diagonal braces, Fiber Bragg Grating optical fibers, or multi-elevation accelerometers to measure local strain $\varepsilon = \nabla u$ and mode-shape curvatures, triggered hierarchically once the 2-sensor Level 1 system flags global damage.
+
+Tenth, what is the single biggest engineering lesson of Project A? Physics beats blind model complexity. Grounding the pipeline in mechanics enabled us to catch mismatched mesh node IDs, discover the out-of-plane `U2/U1` sign flip that generalizes Task 1 to unseen tower heights at 98.25% LOGO Recall, prove mathematically why Task 2 is under-observed, and recognize why simple linear Ridge Regression at `0.61 mm` RMSE outperforms a Neural Network at `2.61 mm` on linear-elastic Hooke's law in Task 3.
+
+### Five-Minute Pocket Cheat Sheet
+
+| Topic | The Key Fact / Number to Remember |
+| :--- | :--- |
+| Dataset | 8 Abaqus FEM `.rpt` runs with 4 Healthy and 4 Damaged, across 2 heights of `17.0 m` and `15.5 m`, 2 loads of `1 MN` and `2 MN`, 101 steps over $0\text{–}4\text{ s}$ with $\Delta t = 0.04\text{ s}$, 100 active steps per run giving 800 rows, zero noise. |
+| Partitioning | Run-grouped 4 Train / 2 Val / 2 Test for zero temporal leakage, train-only `StandardScaler`, and run-grouped `StratifiedGroupKFold(2)` for SVM calibration. |
+| Secret Physics Clue | Load doubles bending by +100% versus damage at +3.9%. Pure dimensionless twist ratio $\gamma_{\text{top}} = U_2/U_1$ stays positive when healthy and flips negative when damaged. |
+| Task 1 Winner | Tuned 32-16 MLP: 99.5% Acc, 100% Recall with 0 FN and 1 FP, `AUC = 0.9982`. Random Forest: 99.0% Acc, rising to 99.5% on Pure 11 with `AUC = 1.000`. |
+| Stress Test, LOGO | On completely unseen tower heights: Pure 11 MLP reaches 98.25% Recall and `AUC = 0.9942`, versus Full 15 at 48.25% Recall and Raw at 70.5% Acc. PCA with 5 components fails at 50–65% Acc. |
+| Task 2 Verdict | Unsolvable for 4 reasons: no location labels, only 2 nodes giving 6 DOFs so $\operatorname{rank}(C) \le 6 \ll N_{\text{dof}}$, non-unique member breaks, and no local strain gradients. |
+| Task 3 Winner | Ridge Regression with $\alpha=10^{-6}$: `0.61 mm` RMSE and `R² = 0.9999`, beating 2-step linear extrapolation at `1.05 mm`, Random Forest at `1.48 mm`, and MLP at `2.61 mm` because steel obeys linear Hooke's law $Ku=F$. |
+
+: One-glance cheat sheet of every verified number and takeaway in CIE26 Project A. {#tbl-cheatsheet tbl-colwidths="[22,78]"}

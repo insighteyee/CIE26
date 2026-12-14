@@ -10,6 +10,29 @@ from sklearn.decomposition import PCA
 
 from .ingestion import CANONICAL_CHANNELS, SimulationRun
 
+LOAD_SCALED_DELTA_COLUMNS: tuple[str, ...] = (
+    "delta_U1",
+    "delta_U2",
+    "delta_U3",
+    "delta_U_mag",
+)
+
+PURE_INVARIANT_COLUMNS: tuple[str, ...] = (
+    "norm_delta_U1",
+    "norm_delta_U2",
+    "norm_delta_U3",
+    "norm_delta_U_mag",
+    "kappa",
+    "kappa_u1",
+    "gamma_top",
+    "gamma_arm",
+    "gamma_top_mag",
+    "gamma_arm_mag",
+    "arm_u3_u1_ratio",
+)
+
+FULL_INVARIANT_COLUMNS: tuple[str, ...] = LOAD_SCALED_DELTA_COLUMNS + PURE_INVARIANT_COLUMNS
+
 
 def _stabilized_divide(
     numerator: np.ndarray,
@@ -134,33 +157,18 @@ def build_feature_matrix(
     runs: Sequence[SimulationRun],
     t_load: float = 0.0,
     eps: float = 1e-12,
+    pure_invariants_only: bool = False,
 ) -> tuple[pd.DataFrame, np.ndarray, list[str]]:
     """Construct per-timestep invariant feature matrix X, labels y, and grouping run_ids."""
     feature_frames: list[pd.DataFrame] = []
     labels: list[np.ndarray] = []
     run_ids: list[str] = []
 
+    invariant_cols = list(PURE_INVARIANT_COLUMNS if pure_invariants_only else FULL_INVARIANT_COLUMNS)
+
     for run in runs:
         masked = mask_initial_steps(run, t_load=t_load)
         inv_df = compute_kinematic_invariants(masked, eps=eps)
-        # Include Delta U_i, compliance ratio kappa, and cross-axis coupling gamma
-        invariant_cols = [
-            "delta_U1",
-            "delta_U2",
-            "delta_U3",
-            "delta_U_mag",
-            "norm_delta_U1",
-            "norm_delta_U2",
-            "norm_delta_U3",
-            "norm_delta_U_mag",
-            "kappa",
-            "kappa_u1",
-            "gamma_top",
-            "gamma_arm",
-            "gamma_top_mag",
-            "gamma_arm_mag",
-            "arm_u3_u1_ratio",
-        ]
         selected = inv_df[invariant_cols].copy()
         feature_frames.append(selected)
         labels.append(np.full(len(selected), run.label, dtype=np.int64))
@@ -169,6 +177,37 @@ def build_feature_matrix(
     X_df = pd.concat(feature_frames, ignore_index=True)
     y = np.concatenate(labels)
     return X_df, y, run_ids
+
+
+def summarize_u2_sign_physics(runs: Sequence[SimulationRun]) -> pd.DataFrame:
+    """Summarize out-of-plane U2 sign inversion at peak load and drift at zero-crossings."""
+    rows: list[dict[str, float | int | str]] = []
+    for run in runs:
+        masked = mask_initial_steps(run)
+        inv = compute_kinematic_invariants(masked)
+        t = masked.time
+        ch = masked.channels
+        idx_t1 = int(np.argmin(np.abs(t - 1.0)))
+        idx_t2 = int(np.argmin(np.abs(t - 2.0)))
+        idx_t3 = int(np.argmin(np.abs(t - 3.0)))
+        rows.append(
+            {
+                "run_id": run.run_id,
+                "label": run.label,
+                "geometry": run.geometry_tag,
+                "load_mn": run.load_mn,
+                "top_U1_t1": float(ch["top_U1"].iloc[idx_t1]),
+                "top_U2_t1": float(ch["top_U2"].iloc[idx_t1]),
+                "gamma_top_t1": float(inv["gamma_top"].iloc[idx_t1]),
+                "top_U2_t2": float(ch["top_U2"].iloc[idx_t2]),
+                "top_U3_t2": float(ch["top_U3"].iloc[idx_t2]),
+                "top_U1_t3": float(ch["top_U1"].iloc[idx_t3]),
+                "top_U2_t3": float(ch["top_U2"].iloc[idx_t3]),
+                "gamma_top_t3": float(inv["gamma_top"].iloc[idx_t3]),
+                "gamma_top_mag_mean": float(inv["gamma_top_mag"].mean()),
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def build_raw_feature_matrix(

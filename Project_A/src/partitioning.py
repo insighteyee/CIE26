@@ -23,6 +23,7 @@ class DatasetSplits:
     val_run_ids: list[str]
     test_run_ids: list[str]
     scaler: StandardScaler
+    train_row_run_ids: np.ndarray | None = None
 
 
 def split_by_simulation_run(
@@ -167,4 +168,61 @@ def standardize_splits(
         val_run_ids=val_runs,
         test_run_ids=test_runs,
         scaler=scaler,
+        train_row_run_ids=run_arr[train_idx].copy(),
     )
+
+
+def make_cross_condition_splits(
+    run_ids: Sequence[str],
+    run_metadata: dict[str, tuple[int, str, float]],
+) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    """Generate Leave-One-Load-Out, Leave-One-Geometry-Out, and 4-fold LOPO run-grouped splits.
+
+    Each returned item is (split_name, train_idx, test_idx) with strictly disjoint run_ids
+    and both classes represented in both train and test partitions.
+    """
+    run_arr = np.asarray(run_ids)
+    all_idx = np.arange(len(run_arr))
+    unique_runs = list(dict.fromkeys(run_arr.tolist()))
+
+    specs: list[tuple[str, set[str]]] = [
+        (
+            "LOLO_Holdout_2MN",
+            {r for r in unique_runs if run_metadata[r][2] == 2.0},
+        ),
+        (
+            "LOLO_Holdout_1MN",
+            {r for r in unique_runs if run_metadata[r][2] == 1.0},
+        ),
+        (
+            "LOGO_Holdout_short",
+            {r for r in unique_runs if run_metadata[r][1] == "short"},
+        ),
+        (
+            "LOGO_Holdout_long",
+            {r for r in unique_runs if run_metadata[r][1] == "long"},
+        ),
+    ]
+
+    # Balanced 4-fold Leave-One-Pair-Out (LOPO) covering every healthy & damaged run exactly once
+    # Each held-out pair combines complementary (geometry, load) across class 0 and class 1.
+    lopo_pairs = [
+        ("LOPO_Fold1_c0L1_c1S2", {"c0_long_1MN", "c1_short_2MN"}),
+        ("LOPO_Fold2_c0L2_c1S1", {"c0_long_2MN", "c1_short_1MN"}),
+        ("LOPO_Fold3_c0S1_c1L2", {"c0_short_1MN", "c1_long_2MN"}),
+        ("LOPO_Fold4_c0S2_c1L1", {"c0_short_2MN", "c1_long_1MN"}),
+    ]
+    available_set = set(unique_runs)
+    for name, te_runs in lopo_pairs:
+        if te_runs.issubset(available_set):
+            specs.append((name, te_runs))
+
+    result: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for name, te_runs in specs:
+        tr_runs = available_set - te_runs
+        if not te_runs or not tr_runs:
+            continue
+        tr_idx = all_idx[np.isin(run_arr, list(tr_runs))]
+        te_idx = all_idx[np.isin(run_arr, list(te_runs))]
+        result.append((name, tr_idx, te_idx))
+    return result

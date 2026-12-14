@@ -1,0 +1,342 @@
+---
+title: "Project A — Machine Learning for Structural Health Monitoring of High-Voltage Power Transmission Poles"
+subtitle: "Computational Intelligence in Engineering (RWTH Aachen University — WS 2026/27)"
+author:
+  - name: "Phuong-Nam Nguyen"
+    email: "phuong-nam.nguyen@rwth-aachen.de"
+    affiliation: "RWTH Aachen University"
+date: today
+format:
+  typst:
+    section-numbering: 1.1.a
+    columns: 1
+    papersize: a4
+    margin:
+      x: 0.85in
+      y: 0.85in
+    fontsize: 13pt
+    mainfont: "Libertinus Serif"
+    toc: true
+    toc-depth: 2
+    include-in-header:
+      text: |
+        #show table: set text(size: 8.5pt)
+        #set table(inset: (x: 4pt, y: 4pt))
+---
+
+## Executive Summary
+
+This technical report presents the end-to-end data-driven Structural Health Monitoring (SHM) pipeline developed for **Project A** in *Computational Intelligence in Engineering* (RWTH Aachen University). Using deterministic dynamic Finite Element Method (FEM) displacement time histories of 3D stainless-steel lattice transmission poles spanning two tower geometries (`long` 17.0 m, `short` 15.5 m), two lateral dynamic peak loads (1 MN, 2 MN), and two health states (`class 0` healthy, `class 1` damaged), the study addresses all three engineering tasks and five course learning objectives from `ProjectA-Introduction.pdf`:
+
+1. **Task 1 — Global Anomaly Detection (Level 1 SHM):** Five supervised classifiers (`LogisticRegression`, `SVM_Linear`, `SVM_RBF`, `RandomForest`, and a custom NumPy `(32, 16)` ReLU `MLP`) were benchmarked under strict run-grouped partitioning and train-only standardization, with internal SVM Platt calibration hardened via run-grouped `StratifiedGroupKFold(2)` to eliminate temporal fold leakage. Validation-calibrated decision thresholds ($\tau$) achieve **100% test recall (0 False Negatives)** across all five models on unseen test runs, with the hyperparameter-tuned **MLP** (`lr = 3e-3`, `l2_reg = 1e-4`, `batch_size = 16`) attaining **99.5% accuracy (F1 = 0.9950, ROC-AUC = 0.9982, 1 FP)** and **Random Forest** reaching **99.0% accuracy (ROC-AUC = 1.0000)** on the 15-feature invariant set and **99.5% accuracy** on pure dimensionless invariants.
+2. **Task 2 — Defect Localization Feasibility (Level 2 SHM):** A four-part mathematical and dataset-level proof establishes why spatial defect localization is unsolvable on this dataset: (0) complete absence of spatial defect-location ground-truth labels, (1) observation operator rank deficiency ($\operatorname{rank}(C) \le 6 \ll N_{\text{dof}}$), (2) non-uniqueness of element stiffness perturbations ($\partial y/\partial \delta \in \mathbb{R}^{6 \times M}$), and (3) absence of spatial strain gradients $\nabla u$, reinforced by empirical cross-load global compliance overlap ($\Delta\kappa = 8.2 \times 10^{-5}$).
+3. **Task 3 — Top-Node Displacement Prediction (System Identification):** Predicting primary lateral top-node displacement `top_U1` from 5 historical lags and 4 concurrent cross-arm channels yields **RMSE = 0.6108 mm ($R^2 = 0.999871$)** with validation-tuned **Ridge Regression** ($\alpha = 10^{-6}$), decisively beating naive persistence (`3.6335 mm`) and 2-step linear extrapolation (`1.0546 mm`). By contrast, `RandomForestRegressor` (`1.4800 mm`) and tuned `MLPRegressor` (`2.6120 mm` test vs. `0.6111 mm` validation) underperform linear extrapolation on the unseen tower geometry because Hooke's law ($Ku = F$) is linear whereas piecewise-linear/tree models overfit the validation tower's stiffness slope.
+4. **Cross-Condition Robustness & Pure Invariance Discovery:** Removing the four load-scaled relative displacements (`delta_U1..delta_U_mag`) to form an **11-feature pure dimensionless invariant set** boosts `LogisticRegression` test accuracy from `84.5%` to `96.0%`, lifts Leave-One-Geometry-Out (unseen tower) **MLP recall from 48.25% to 98.25% (ROC-AUC 0.9233 → 0.9942)**, and achieves **99.62% mean accuracy (ROC-AUC = 1.0000)** across 4-fold Leave-One-Pair-Out (LOPO) cross-validation.
+
+## Physical System, Dataset Verification & Node Canonicalization
+
+### Structural Configurations & Loading Protocol
+
+The monitored structures are 3D linear-elastic stainless-steel lattice transmission poles fixed at four corner foundation supports ($u_x = u_y = u_z = 0$), loaded by distributed gravity along the vertical $Z$-axis and a time-dependent concentrated lateral force along the global $X$-axis at the upper cross-arm tip. The dynamic response is governed by elastodynamic equilibrium (@eq-dynamics) reducing in the quasi-static regime to linear stiffness equilibrium (@eq-static):
+
+$$
+M \ddot{u}(t) + C \dot{u}(t) + K u(t) = F(t)
+$$ {#eq-dynamics}
+
+$$
+K u = F, \qquad \|u(t)\|_2 = \sqrt{U_1(t)^2 + U_2(t)^2 + U_3(t)^2}
+$$ {#eq-static}
+
+::: {#fig-geometries layout-ncol=2}
+![Long tower geometry (17.0 m, 3 cross-arm tiers).](LongStructure_17m.png){#fig-long width="92%"}
+
+![Short tower geometry (15.5 m, 2 cross-arm tiers).](ShortStructure_15.5m.png){#fig-short width="92%"}
+
+Finite Element Method (FEM) structural meshes, four fixed base supports, distributed gravity vector, and concentrated lateral cross-arm loading for both power pole geometries.
+:::
+
+Each Abaqus `.rpt` simulation records 101 deterministic, noise-free displacement time steps over $t \in [0.0, 4.0]\text{ s}$ ($\Delta t = 0.04\text{ s}$) across a full cyclic lateral load reversal (positive peak at $t = 1.0\text{ s}$, zero lateral crossing at $t = 2.0\text{ s}$, negative peak at $t = 3.0\text{ s}$, return to zero lateral load at $t = 4.0\text{ s}$).
+
+### Heterogeneous Mesh Node IDs vs. Lecture Specification
+
+A critical data-engineering finding emerged during ingestion audit against `ProjectA-Introduction.pdf` (Slides 26–27):
+
+- Slide 26 lists `Node 332` as tower top and `Node 359` as loading point, whereas Slide 27's data table shows `N: 332` exhibiting large vertical bending deflection ($\lvert U_3 \rvert / \lvert U_1 \rvert = 0.493$) and `N: 359` exhibiting negligible vertical deflection ($\lvert U_3 \rvert / \lvert U_1 \rvert = 0.0026$).
+- In the actual `.rpt` dataset files, `Node 332` does not appear at all: node IDs vary across every mesh (`83 / 156` for `long`, `359 / 333` for healthy `short`, and `257 / 231` for damaged `short`) and column order reverses between `long` and `short` files.
+
+Under cantilever lateral bending, the centerline pinnacle (`top`) experiences maximum lateral deflection $U_1$ and minimal vertical deflection ($\max\lvert U_3 \rvert/\max\lvert U_1 \rvert < 0.01$), whereas the cantilevered cross-arm tip (`arm`) rotates with lever arm $L_{\text{arm}}$, inducing large coupled vertical deflection $U_3 \approx L_{\text{arm}} \theta_y$ ($\max\lvert U_3 \rvert/\max\lvert U_1 \rvert \approx 0.48\text{–}0.50$). `src/ingestion.py` canonicalizes `top` and `arm` automatically from this physical ratio and verifies Euclidean norm integrity (@tbl-ingestion).
+
+| Run ID | Cls | Geom. | Load (MN) | Top / Arm | Max Norm Err (m) | Top $\lvert U_3\rvert/\lvert U_1\rvert$ | Arm $\lvert U_3\rvert/\lvert U_1\rvert$ | Valid |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `c0_long_1MN` | 0 | `long` | 1.0 | 83 / 156 | $9.24 \times 10^{-8}$ | 0.00848 | 0.49574 | True |
+| `c0_long_2MN` | 0 | `long` | 2.0 | 83 / 156 | $8.06 \times 10^{-7}$ | 0.00937 | 0.49616 | True |
+| `c0_short_1MN` | 0 | `short` | 1.0 | 359 / 333 | $1.11 \times 10^{-7}$ | 0.00871 | 0.48657 | True |
+| `c0_short_2MN` | 0 | `short` | 2.0 | 359 / 333 | $8.45 \times 10^{-7}$ | 0.00725 | 0.48462 | True |
+| `c1_long_1MN` | 1 | `long` | 1.0 | 83 / 156 | $9.20 \times 10^{-8}$ | 0.00867 | 0.48700 | True |
+| `c1_long_2MN` | 1 | `long` | 2.0 | 83 / 156 | $8.16 \times 10^{-7}$ | 0.00959 | 0.48733 | True |
+| `c1_short_1MN` | 1 | `short` | 1.0 | 257 / 231 | $8.93 \times 10^{-8}$ | 0.00863 | 0.47874 | True |
+| `c1_short_2MN` | 1 | `short` | 2.0 | 257 / 231 | $7.47 \times 10^{-7}$ | 0.00748 | 0.47703 | True |
+
+: Phase 1 dataset ingestion, kinematic node canonicalization, and Euclidean norm verification across all 8 Abaqus `.rpt` runs (101 steps each, $t \in [0.0, 4.0]\text{ s}$, $\Delta t = 0.04\text{ s}$, zero NaN/Inf). {#tbl-ingestion tbl-colwidths="[18,6,9,10,11,15,12,12,7]"}
+
+## Preprocessing, Kinematic Invariants & Leak-Free Partitioning
+
+### Temporal Masking & Zero-Crossing Physics
+
+At $t = 0.0\text{ s}$, all displacements vanish identically ($U = 0$). `mask_initial_steps` removes pre-excitation zero-displacement states ($t \le 0.0\text{ s}$ or $\max(\|U^{\text{top}}\|, \|U^{\text{arm}}\|) \le 10^{-9}\text{ m}$), retaining 100 active steps per run (800 samples total).
+
+Inspection of the full 4-second loading cycle reveals a secondary subtlety at the lateral load reversals ($t = 2.0\text{ s}$ and $t = 4.0\text{ s}$): lateral displacement $U_1$ crosses zero ($\lvert U_1 \rvert \sim 10^{-5}\text{ m}$), while a secular vertical gravity deflection $U_3$ ($+3.2 \times 10^{-4}\text{ m}$ at $t = 2.0\text{ s}$, $+6.4 \times 10^{-4}\text{ m}$ at $t = 4.0\text{ s}$) and small negative $U_2$ offset remain nonzero. To prevent singular division spikes in component ratios without discarding reversal transitions, signed denominators are sign-clamped at a physical floor of $10^{-4}\text{ m}$.
+
+### Kinematic Invariants & Pure vs. Full Feature Regimes
+
+Doubling the external load ($1\text{ MN} \to 2\text{ MN}$) increases raw deflections by ~100% (`2.0088×` measured on `delta_U1`), whereas structural damage alters lateral stiffness by only ~3.9%. Consequently, a healthy tower at 2 MN deflects nearly twice as much as a damaged tower at 1 MN. We engineer 15 descriptors partitioned into two physically distinct subsets (@eq-invariants):
+
+$$
+\Delta U_i(t) = U_i^{\text{top}} - U_i^{\text{arm}}, \qquad
+\tilde{\Delta U}_i(t) = \frac{\Delta U_i(t)}{\|U^{\text{arm}}(t)\|_2 + \epsilon}, \qquad
+\kappa(t) = \frac{\|U^{\text{top}}(t)\|_2}{\|U^{\text{arm}}(t)\|_2 + \epsilon}, \qquad
+\gamma(t) = \frac{U_2(t)}{U_1(t) + \epsilon}
+$$ {#eq-invariants}
+
+- **Load-Scaled Relative Displacements (4 features):** `delta_U1`, `delta_U2`, `delta_U3`, `delta_U_mag` — isolate upper-tower flexure but still scale linearly with external force magnitude.
+- **Pure Dimensionless Kinematic Invariants (11 features):** normalized relative deflections ($\tilde{\Delta U}_1, \tilde{\Delta U}_2, \tilde{\Delta U}_3, \tilde{\Delta U}_{\text{mag}}$), compliance ratios ($\kappa, \kappa_{U_1}$), out-of-plane cross-axis coupling ratios ($\gamma_{\text{top}}, \gamma_{\text{arm}}, \gamma_{\text{top,mag}}, \gamma_{\text{arm,mag}}$), and cross-arm bending coupling ($\beta_{\text{arm}} = U_3^{\text{arm}}/U_1^{\text{arm}}$).
+- **PCA Compression (5 components):** Fitting `PCA(n_components=0.95)` strictly on standardized training features retains 5 principal components explaining `95.33%` of total variance; this regime is explicitly evaluated in the 4-way feature ablation (@tbl-fourway).
+
+### Out-of-Plane `U2/U1` Sign-Flip Discovery
+
+Direct inspection of `top_U2` across all 8 runs uncovers the exact mechanical mechanism separating healthy and damaged towers (@tbl-u2physics):
+
+- In **healthy (`class 0`)** runs, lateral loading along $+X$ ($t = 1.0\text{ s}$) induces **positive** out-of-plane displacement `top_U2` (`+1.03e-4` to `+2.15e-4 m`, giving $\gamma_{\text{top}} \approx +1.16 \times 10^{-3}$ for `long` and $+1.87 \times 10^{-3}$ for `short`), and loading along $-X$ ($t = 3.0\text{ s}$) induces negative `top_U2` ($\gamma_{\text{top}} > 0$ throughout peak loading).
+- In **damaged (`class 1`)** runs, asymmetric member stiffness loss **inverts the sign of out-of-plane torsional coupling**: at $t = 1.0\text{ s}$, `top_U2` is **negative** (`-2.99e-6` to `-5.27e-5 m`, $\gamma_{\text{top}} \approx -2.85 \times 10^{-4}$ for `long` and $-4.9 \times 10^{-5}$ for `short`), and at $t = 3.0\text{ s}$, `top_U2` flips positive ($\gamma_{\text{top}} < 0$).
+- Right before the $t = 2.0\text{ s}$ zero-crossing (`t = 1.92–1.96 s`), the small negative gravity drift in `top_U2` drags healthy `gamma_top` briefly negative while `top_U1` is still positive, explaining why **100% of nonlinear False Positives occur precisely at `t = 1.92–1.96 s`**.
+
+| Run ID | Cls | $U_1^{\text{top}}$ ($t=1\text{ s}$) | $U_2^{\text{top}}$ ($t=1\text{ s}$) | $\gamma_{\text{top}}$ ($t=1\text{ s}$) | $U_2^{\text{top}}$ ($t=3\text{ s}$) | $\gamma_{\text{top}}$ ($t=3\text{ s}$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `c0_long_1MN` | 0 | $+0.09048$ | $+1.051 \times 10^{-4}$ | $+1.161 \times 10^{-3}$ | $-1.286 \times 10^{-4}$ | $+1.404 \times 10^{-3}$ |
+| `c0_long_2MN` | 0 | $+0.17997$ | $+2.147 \times 10^{-4}$ | $+1.193 \times 10^{-3}$ | $-2.421 \times 10^{-4}$ | $+1.314 \times 10^{-3}$ |
+| `c0_short_1MN` | 0 | $+0.05501$ | $+1.027 \times 10^{-4}$ | $+1.866 \times 10^{-3}$ | $-1.202 \times 10^{-4}$ | $+2.167 \times 10^{-3}$ |
+| `c0_short_2MN` | 0 | $+0.10962$ | $+2.086 \times 10^{-4}$ | $+1.903 \times 10^{-3}$ | $-2.291 \times 10^{-4}$ | $+2.058 \times 10^{-3}$ |
+| `c1_long_1MN` | 1 | $+0.09401$ | $-2.713 \times 10^{-5}$ | $-2.886 \times 10^{-4}$ | $+2.516 \times 10^{-5}$ | $-2.643 \times 10^{-4}$ |
+| `c1_long_2MN` | 1 | $+0.18700$ | $-5.272 \times 10^{-5}$ | $-2.819 \times 10^{-4}$ | $+5.322 \times 10^{-5}$ | $-2.779 \times 10^{-4}$ |
+| `c1_short_1MN` | 1 | $+0.05774$ | $-2.989 \times 10^{-6}$ | $-5.177 \times 10^{-5}$ | $+2.546 \times 10^{-6}$ | $-4.373 \times 10^{-5}$ |
+| `c1_short_2MN` | 1 | $+0.11506$ | $-5.231 \times 10^{-6}$ | $-4.546 \times 10^{-5}$ | $+6.344 \times 10^{-6}$ | $-5.428 \times 10^{-5}$ |
+
+: Peak-load out-of-plane coupling (`top_U2` and $\gamma_{\text{top}} = U_2/U_1$) demonstrating load-invariant sign inversion between healthy ($\gamma_{\text{top}} > 0$) and damaged ($\gamma_{\text{top}} < 0$) structures. {#tbl-u2physics tbl-colwidths="[18,6,14,16,15,16,15]"}
+
+### Run-Grouped Partitioning & Zero-Leakage Standardization
+
+To prevent temporal autocorrelation leakage between adjacent $\Delta t = 0.04\text{ s}$ samples, `split_by_simulation_run` partitions strictly at the **whole-run level**. Note an important finite-sample constraint: although `projectA-instructions.md` specifies a 70/15/15 split, having only **4 runs per class** makes a 70/15/15 3-way run-grouped split mathematically impossible (`max(1, round(4 × 0.15)) = 1` run per class for validation and test), yielding an effective **50% Train / 25% Val / 25% Test** partition:
+
+- **Training (4 runs, 400 steps):** `c0_long_1MN`, `c0_short_2MN`, `c1_long_2MN`, `c1_short_1MN` (spans both classes, geometries, and loads with zero load-class correlation).
+- **Validation (2 runs, 200 steps):** `c0_long_2MN`, `c1_long_1MN` (unseen `long` combinations; used exclusively for hyperparameter selection, early stopping, and threshold calibration $\tau$).
+- **Test (2 runs, 200 steps):** `c0_short_1MN`, `c1_short_2MN` (held-out unseen `short` combinations; touched strictly for final evaluation).
+
+`StandardScaler` ($z = (x - \mu_{\text{train}})/\sigma_{\text{train}}$) is fitted exclusively on `X_train` (verified $\lvert\mu_{\text{train}}\rvert < 10^{-14}$, $\lvert\sigma_{\text{train}} - 1\rvert < 10^{-15}$). Because any single 4/2/2 split places `long` in validation and `short` in test, @sec-robustness supplements this protocol with Leave-One-Load-Out, Leave-One-Geometry-Out, and 4-fold LOPO cross-validation.
+
+## Task 1: Global Anomaly Detection, Hyperparameter Tuning & Feature Ablation
+
+### Leak-Free Calibration, Asymmetric Risk Policy & Tuned Benchmark
+
+Two methodological safeguards govern Task 1 modeling:
+
+1. **Run-Grouped Internal Calibration:** `CalibratedClassifierCV` for `SVM_Linear` and `SVM_RBF` uses `StratifiedGroupKFold(n_splits=2)` grouped by `train_row_run_ids` rather than default row-level `StratifiedKFold(5)`, eliminating internal temporal leakage during Platt probability scaling.
+2. **Safety-First Threshold Calibration:** Because a False Negative ($FN$, undetected structural defect) risks catastrophic tower collapse whereas a False Positive ($FP$) triggers a secondary inspection, `calibrate_recall_threshold` selects the median validation threshold $\tau$ achieving $\text{Recall}_{\text{val}} = 1.0$ while maximizing validation $F_1$.
+
+| Model | Val-Tuned Hyperparameters | $\tau$ | Acc | Prec | Rec | $F_1$ | AUC | $FN$/$FP$ |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Logistic Reg. | $C=100.0$ | 0.021 | 0.8450 | 0.7634 | **1.000** | 0.8658 | 1.0000 | **0**/31 |
+| Linear SVM | $C=10.0$, SGKF(2) | 0.280 | 0.5000 | 0.5000 | **1.000** | 0.6667 | 0.9999 | **0**/100 |
+| RBF SVM | $C=10.0$, $\gamma=\text{scale}$, SGKF(2) | 0.439 | 0.9900 | 0.9804 | **1.000** | 0.9901 | 0.9900 | **0**/2 |
+| Random Forest | 200 trees, depth=10 | 0.340 | 0.9900 | 0.9804 | **1.000** | 0.9901 | 1.0000 | **0**/2 |
+| **MLP (Tuned)** | **(32,16), lr=3e-3, l2=1e-4, bs=16** | **0.250** | **0.9950** | **0.9901** | **1.000** | **0.9950** | **0.9982** | **0**/1 |
+
+: Task 1 test-set benchmark on the 15-feature invariant set with validation-tuned hyperparameters and recall-prioritized threshold calibration (`seed=42`). {#tbl-task1 tbl-colwidths="[14,28,7,8,8,8,8,9,10]"}
+
+![Task 1 Receiver Operating Characteristic (ROC) curves across all five benchmarked classifiers.](outputs/classification_roc_curves.png){#fig-roc width="70%"}
+
+![Task 1 test-set confusion matrices at validation-calibrated zero-FN thresholds.](outputs/classification_confusion_matrices.png){#fig-cm width="98%"}
+
+### Four-Way Feature Regime Ablation & Physical Interpretation
+
+To rigorously quantify the impact of feature engineering—and resolve why `Raw_MLP` achieved 100% test accuracy on the primary split—all five models were evaluated across four feature regimes (@tbl-fourway).
+
+| Model | Raw (8) Acc | Raw (8) AUC | Pure (11) Acc | Pure (11) AUC | Full (15) Acc | Full (15) AUC | PCA (5) Acc | PCA (5) AUC |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Logistic Reg. | 0.5000 | 0.7827 | **0.9600** | **1.0000** | 0.8450 | 1.0000 | 0.6500 | 0.7852 |
+| Linear SVM | 0.4700 | 0.2110 | **0.7150** | **0.9999** | 0.5000 | 0.9999 | 0.6250 | 0.5830 |
+| RBF SVM | 0.9550 | 0.9885 | **0.9900** | 0.9900 | 0.9900 | 0.9900 | 0.9800 | 0.9900 |
+| Random Forest | 0.9800 | 0.9979 | **0.9950** | **1.0000** | 0.9900 | 1.0000 | 0.5000 | 0.7075 |
+| MLP | 1.0000 | 1.0000 | 0.9900 | **1.0000** | **0.9950** | 0.9982 | 0.6500 | 0.6282 |
+
+: Four-way Task 1 feature ablation comparing raw displacements (8), pure dimensionless invariants (11), full invariants including load-scaled $\Delta U$ (15), and 5-component PCA (95.33% variance). {#tbl-fourway tbl-colwidths="[16,10.5,10.5,10.5,10.5,10.5,10.5,10.5,10.5]"}
+
+Four core engineering insights emerge from @tbl-fourway and @fig-feat-u2:
+
+1. **Removing Load-Scaled $\Delta U$ Dramatically Improves Linear & Tree Classifiers:** Switching from `Full (15)` to `Pure (11)` raises `LogisticRegression` accuracy from `84.5%` to `96.0%` (+11.5 pp), `SVM_Linear` from `50.0%` to `71.5%` (+21.5 pp), and `RandomForest` from `99.0%` to `99.5%`.
+2. **Why `Raw_MLP` Achieves 100% on the Fixed Split (While Linear Models Fail):** In the raw feature space, `RandomForest` Gini importance (@fig-feat-u2) confirms that `top_U2` (`0.456`) and `arm_U2` (`0.135`) dominate classification. Because the sign of `top_U2` flips with both loading half-cycle ($U_1 \gtrless 0$) and health state, separating classes from raw channels is an **XOR-like multiplicative boundary** ($\operatorname{sign}(U_1 \cdot U_2)$). Linear classifiers fail completely (`AUC = 0.211–0.783`), whereas a 2-layer ReLU MLP approximates the XOR interaction directly. However, as @sec-robustness demonstrates, `Raw_MLP` degrades sharply under unseen tower geometries (`LOGO Acc = 70.5%` vs. `92.6%` for `Pure (11)` MLP).
+3. **Why Unsupervised PCA (5 Components) Hurts Classification:** Retaining 95.33% variance via PCA collapses `RandomForest` (`50.0%` Acc, `0.7075` AUC) and `MLP` (`65.0%` Acc, `0.6282` AUC). Unsupervised variance maximization is dominated by the large primary $U_1$ loading wave and discards the tiny ($\sim 10^{-4}\text{ m}$) out-of-plane `U2`/`gamma_top` damage signal.
+4. **Error Timestamp Diagnosis:** On the invariant test set, `MLP` has exactly **1 FP** (`t = 1.96 s`, `c0_short_1MN`), while `SVM_RBF` and `RandomForest` have exactly **2 FPs** (`t = 1.92, 1.96 s`, `c0_short_1MN`)—all occurring in the pre-reversal drift window highlighted in @fig-feat-u2.
+
+![Left & Center: Random Forest Gini feature importances confirming out-of-plane coupling (`gamma_top = 0.374`, `gamma_arm = 0.140`, `gamma_top_mag = 0.132`) and raw `top_U2` (`0.456`) drive anomaly detection. Right: Physical `gamma_top` sign-flip trajectory and the pre-reversal FP zone (`t = 1.92–1.96 s`).](outputs/feature_importance_and_u2_physics.png){#fig-feat-u2 width="98%"}
+
+### Underfitting-First Diagnostics & Hyperparameter Sensitivity
+
+Per the diagnostic protocol (`underfit_loss_tol = 0.4`), `train_mlp_classifier` verifies unregularized training-loss convergence before applying $L_2$ regularization and early stopping (`Invariants_MLP`: `min_train_bce = 0.000514`, `min_val_bce = 0.010594`, `stopped_epoch = 112`, regime `well_fitted`; `Raw_MLP`: `min_train_bce = 0.007719`, `min_val_bce = 0.007712`, `stopped_epoch = 300`; @fig-mlp-loss).
+
+![MLP training and validation Binary Cross-Entropy (BCE) loss curves (raw and 5-epoch moving average) with early-stopping markers.](outputs/mlp_loss_curves.png){#fig-mlp-loss width="92%"}
+
+Structured 1D hyperparameter sweeps (@fig-hparams and @tbl-mlp-sweep) quantify how capacity, learning rate, $L_2$ weight decay, and batch size shape optimization and generalization:
+
+- **Capacity (`hidden_units`):** `(16,)` slightly underfits validation (`val_bce = 0.0368`, 2 FP), `(32, 16)` hits the sweet spot (`val_bce = 0.0139`, 1 FP), and widening to `(64, 32)` increases validation BCE to `0.0459` (overfitting the 4 training runs).
+- **Learning Rate (`lr`):** `3e-4` converges slowly (hitting the 300-epoch cap), **`3e-3`** achieves the lowest validation BCE (`0.010594`) in just 112 epochs, while `1e-2` triggers early stopping prematurely at epoch 33 (`val_bce = 0.0186`).
+- **Regularization (`l2_reg` & `C`):** Zero regularization (`l2 = 0`) raises validation BCE to `0.0215`, moderate decay (`l2 = 1e-4`) is optimal, and excessive penalty (`l2 = 1e-2`) underfits (`train_bce = 0.0289`, `val_bce = 0.0590`). Similarly, classical `LogisticRegression` and `SVM_RBF` underfit severely at small $C \le 0.1$ (`val_loss > 0.65`) and achieve minimal validation log-loss at $C = 10\text{–}100$.
+
+| Sweep Tag | Arch. | `lr` | `l2` | BS | Min Train BCE | Min Val BCE | Stop Ep. | Test Acc | $FN$/$FP$ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `arch_(16,)` | (16,) | 1e-3 | 1e-4 | 16 | 0.003177 | 0.036788 | 300 | 0.9900 | 0/2 |
+| `arch_(32,16)` | (32,16) | 1e-3 | 1e-4 | 16 | 0.000780 | 0.013944 | 172 | 0.9950 | 0/1 |
+| `arch_(64,32)` | (64,32) | 1e-3 | 1e-4 | 16 | 0.000912 | 0.045931 | 129 | 0.9950 | 0/1 |
+| `lr_3e-4` | (32,16) | 3e-4 | 1e-4 | 16 | 0.001798 | 0.018747 | 300 | 0.9950 | 0/1 |
+| **`lr_3e-3` (Best)** | **(32,16)** | **3e-3** | **1e-4** | **16** | **0.000514** | **0.010594** | **112** | **0.9950** | **0/1** |
+| `lr_1e-2` | (32,16) | 1e-2 | 1e-4 | 16 | 0.000591 | 0.018631 | 33 | 0.9950 | 0/1 |
+| `l2_0` | (32,16) | 1e-3 | 0.0 | 16 | 0.001142 | 0.021538 | 129 | 0.9950 | 0/1 |
+| `l2_1e-2` | (32,16) | 1e-3 | 1e-2 | 16 | 0.028922 | 0.058957 | 109 | 0.9900 | 0/2 |
+| `bs_8` | (32,16) | 1e-3 | 1e-4 | 8 | 0.001258 | 0.017495 | 88 | 0.9950 | 0/1 |
+| `bs_32` | (32,16) | 1e-3 | 1e-4 | 32 | 0.000927 | 0.015598 | 263 | 0.9950 | 0/1 |
+| `bs_64` | (32,16) | 1e-3 | 1e-4 | 64 | 0.001991 | 0.017825 | 300 | 0.9900 | 0/2 |
+
+: Task 1 MLP hyperparameter sensitivity sweep selected by minimum validation BCE loss. {#tbl-mlp-sweep tbl-colwidths="[18,9,8,8,5,12,12,9,10,9]"}
+
+![Hyperparameter sensitivity across Task 1 classical models ($C$), Task 1 MLP (architecture, `lr`, `l2_reg`, batch size), Task 3 Ridge ($\alpha$), and Task 3 `MLPRegressor` (compared against the 2-step linear extrapolation baseline).](outputs/hyperparameter_sensitivity.png){#fig-hparams width="98%"}
+
+## Task 2: Defect Localization Feasibility & Four-Part Proof of Unsolvability
+
+In `ProjectA-Introduction.pdf` (Slide 25), Task 2 asks to *"identify the approximate region in which a defect exists"* and explicitly instructs: *"If certain tasks are fundamentally difficult to solve with the given dataset, explain why."* Level 2 SHM localization is **strictly unsolvable** on the provided dataset for four independent reasons:
+
+1. **Part 0 — Complete Absence of Spatial Ground-Truth Labels (Dataset Blocker):** Before observability physics is even invoked, the dataset contains **only binary global health labels** (`class_0_perfect_structure(healthy)` vs. `class_1_imperfect_structure(damaged)`) with a single damaged simulation per `(geometry, load)` combination. No defect coordinates, member IDs, or structural elevation zone labels exist in filenames, headers, or metadata; supervised Level 2 localization therefore has no target variable $y_{\text{loc}}$ to train or evaluate against.
+2. **Part 1 — Rank-Deficient Observation Operator:** Let $u(t) \in \mathbb{R}^{N_{\text{dof}}}$ denote the full 3D space-truss displacement vector ($N_{\text{dof}} \gg 6$, spanning hundreds of nodes). Monitoring only two discrete nodes defines a linear projection $C \in \mathbb{R}^{6 \times N_{\text{dof}}}$ yielding $y(t) = C u(t) \in \mathbb{R}^6$, bounded strictly by @eq-rank:
+$$
+\operatorname{rank}(C) \le 6 \ll N_{\text{dof}}, \qquad \dim(\ker C) \ge N_{\text{dof}} - 6 \gg 0
+$$ {#eq-rank}
+   Any localized displacement perturbation $\tilde{u}(t) \in \ker(C)$ is mathematically invisible to the two sensors.
+3. **Part 2 — Non-Uniqueness of Stiffness Perturbations:** Parameterizing element-level stiffness degradation across $M \gg 6$ truss members as $\Delta K(\delta) = \sum_{e=1}^{M} \delta_e K_e$ yields measured response $y = C (K_0 - \Delta K(\delta))^{-1} f$. The sensitivity Jacobian $\partial y / \partial \delta \in \mathbb{R}^{6 \times M}$ has rank at most 6 and a nullspace of dimension $\ge M - 6$, creating an infinite manifold of distinct member defects at different elevations or faces that produce identical two-node trajectories.
+4. **Part 3 — Absence of Spatial Strain Gradients & Cross-Load Scalar Ambiguity:** Localizing damage requires local spatial gradients $\varepsilon = \nabla u$ or multi-point mode-shape curvatures $\nabla^2 \phi_r(z)$, which cannot be computed from two global endpoints. Even for a single scalar global compliance metric $\bar{\kappa}$, @tbl-collisions confirms cross-load ambiguity between healthy and damaged runs ($\Delta\kappa = 8.2 \times 10^{-5}$ between `c0_short_2MN` and `c1_short_1MN`), demonstrating that global compliance alone cannot invert structural state across operating loads.
+
+| Run A (Healthy) | Run B (Damaged) | $\lvert\bar{\kappa}_A - \bar{\kappa}_B\rvert$ | Peak $\lvert U_1^{\text{top}}\rvert$ Diff (m) | Within $10^{-3}$ Tol |
+| :--- | :--- | :---: | :---: | :---: |
+| `c0_short_2MN` | `c1_short_1MN` | **0.000082** | 0.053089 | **True** |
+| `c0_long_2MN` | `c1_long_1MN` | **0.000660** | 0.089062 | **True** |
+| `c0_long_2MN` | `c1_long_2MN` | 0.001833 | 0.007233 | False |
+| `c0_long_1MN` | `c1_long_1MN` | 0.001915 | 0.003599 | False |
+| `c0_short_2MN` | `c1_short_2MN` | 0.003246 | 0.005568 | False |
+| `c0_short_1MN` | `c1_short_1MN` | 0.003383 | 0.002776 | False |
+
+: Empirical cross-class global compliance separations illustrating scalar $\bar{\kappa}$ ambiguity across load levels (supporting the inadequacy of global two-node measurements for spatial inversion). {#tbl-collisions tbl-colwidths="[22,22,18,22,16]"}
+
+**Required Instrumentation for Solvable Level 2 SHM:** Distributed uniaxial/rosette strain gauge arrays along corner legs and diagonal braces; multi-elevation triaxial accelerometer networks for mode-shape curvature $\nabla^2 \phi_r(z)$; multiplexed Fiber Bragg Grating (FBG) optical fibers; and localized Digital Image Correlation (DIC) or ultrasonic guided-wave inspection triggered hierarchically after a Level 1 alarm.
+
+## Task 3: Top-Node Displacement Prediction, Baselines & Input Ablations
+
+### Problem Formulation & Main Benchmark
+
+Task 3 predicts top-node displacement $y(t^*)$ in meters from a 9-dimensional vector combining 5 autoregressive historical lags $[y(t^*-\Delta t), \dots, y(t^*-5\Delta t)]$ and 4 concurrent cross-arm channels $[U_1^{\text{arm}}(t^*), U_2^{\text{arm}}(t^*), U_3^{\text{arm}}(t^*), \|U^{\text{arm}}(t^*)\|_2]$ across the exact same leak-free run-grouped split (380 train / 190 val / 190 test samples). We evaluate both the primary lateral component `top_U1` and total Euclidean magnitude `top_U_mag`, benchmarked against two parameter-free physical baselines: **Naive Persistence** ($\hat{y}(t^*) = y(t^*-\Delta t)$) and **2-Step Linear Extrapolation** ($\hat{y}(t^*) = 2y(t^*-\Delta t) - y(t^*-2\Delta t)$).
+
+| Target | Input Regime | Model | Test MSE ($\text{m}^2$) | RMSE (mm) | Test $R^2$ |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| `top_U1` | Lags Only | Naive Persistence $y(t-1)$ | $1.3202 \times 10^{-5}$ | 3.6335 | 0.995429 |
+| `top_U1` | Lags Only | 2-Step Linear Extrapolation | $1.1122 \times 10^{-6}$ | 1.0546 | 0.999615 |
+| `top_U1` | `Lag_Only_5` | Ridge Regression | $1.0192 \times 10^{-6}$ | 1.0095 | 0.999647 |
+| `top_U1` | `Arm_Only_4` | Ridge Regression | $4.6957 \times 10^{-7}$ | 0.6853 | 0.999837 |
+| `top_U1` | **`Combined_9`** | **Ridge Regression ($\alpha = 10^{-6}$)** | **$3.7311 \times 10^{-7}$** | **0.6108** | **0.999871** |
+| `top_U1` | `Combined_9` | Random Forest (`depth=15`) | $2.1905 \times 10^{-6}$ | 1.4800 | 0.999242 |
+| `top_U1` | `Combined_9` | MLP Regr. (`lr=5e-3`, `l2=1e-4`) | $6.8226 \times 10^{-6}$ | 2.6120 | 0.997638 |
+| `top_U_mag` | Lags Only | 2-Step Linear Extrapolation | $1.6045 \times 10^{-6}$ | 1.2667 | 0.998231 |
+| `top_U_mag` | **`Combined_9`** | **Ridge Regression** | **$1.3558 \times 10^{-6}$** | **1.1644** | **0.998505** |
+| `top_U_mag` | `Combined_9` | Random Forest | $2.0462 \times 10^{-6}$ | 1.4305 | 0.997744 |
+| `top_U_mag` | `Combined_9` | MLP Regr. (Tuned) | $2.3824 \times 10^{-6}$ | 1.5435 | 0.997374 |
+
+: Task 3 top-node displacement prediction benchmark across naive baselines, input-regime ablations (`Lag_Only_5`, `Arm_Only_4`, `Combined_9`), and both displacement targets (`top_U1`, `top_U_mag`). {#tbl-task3 tbl-colwidths="[13,15,28,18,13,13]"}
+
+![Task 3 main test benchmark: RMSE (mm), coefficient of determination ($R^2$), and predicted-vs-true parity plot on `top_U1`.](outputs/regression_benchmark.png){#fig-reg-bench width="98%"}
+
+![Left: Task 3 (`top_U1`) RMSE comparison across naive baselines, lag-only, concurrent arm-only, and combined regimes. Right: Tuned `MLPRegressor` log-scale train/validation RMSE convergence demonstrating underfitting resolution (`probe_train = 0.525 mm`, `min_val = 0.611 mm`) prior to test geometry shift.](outputs/task3_baselines_and_loss.png){#fig-reg-abl width="98%"}
+
+### Critical Physical Diagnosis of Regression Models
+
+1. **Linear Elasticity Explains Ridge Dominance:** Only **Ridge Regression** beats 2-step linear extrapolation (`1.0546 mm`) on `top_U1`, achieving `1.0095 mm` (lags only), `0.6853 mm` (concurrent cross-arm only), and **`0.6108 mm` ($R^2 = 0.999871$)** combined. Concurrent cross-arm sensing contributes most of the predictive gain because linear elastostatics ($K u = F$) tightly couples `top_U1` and `arm_U1` instantaneously.
+2. **Why `MLPRegressor` Has a Val-to-Test Gap (`0.611 mm` → `2.612 mm`):** The unregularized capacity probe confirms zero underfitting (`probe_min_train_rmse = 0.5252 mm`), and tuning (`lr = 5e-3`, `l2_reg = 1e-4`, `bs = 16`) drives validation RMSE down to **`0.6111 mm`** (matching Ridge on validation and beating the `1.055 mm` baseline!). However, validation contains only `long` runs ($\kappa \approx 1.24$) while test contains only `short` runs ($\kappa \approx 1.30$). Piecewise-linear ReLU activations overfit the validation tower's transfer slope, and `RandomForestRegressor` (`1.4800 mm`) suffers piecewise-constant tree quantization near extrema—a textbook demonstration of why physics-aligned linear models outperform over-parameterized nonlinear models on linear-elastic mechanics.
+
+## Cross-Condition Generalization Audit (LOLO, LOGO & 4-Fold LOPO CV) {#sec-robustness}
+
+Because the 8-run dataset forces a single 4/2/2 split where `val` is exclusively `long` and `test` is exclusively `short`, we rigorously test generalization across three stricter run-grouped protocols without validation threshold leakage (evaluated at neutral $\tau = 0.5$, @tbl-robustness and @fig-robustness):
+
+1. **Leave-One-Load-Out (LOLO):** Train on 1 MN, test on 2 MN (and vice versa).
+2. **Leave-One-Geometry-Out (LOGO):** Train solely on `long`, test on unseen `short` (and vice versa).
+3. **4-Fold Leave-One-Pair-Out (LOPO) CV:** Four balanced folds holding out complementary `(healthy, damaged)` pairs so every single simulation run is tested unseen.
+
+| Protocol | Feature Regime | LogReg Acc / AUC | RF Acc / AUC | MLP Acc / AUC | MLP Recall |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **LOLO** (Unseen Load) | Raw (8) | 0.5388 / 0.5527 | 0.9962 / 1.0000 | 0.9975 / 1.0000 | 0.9975 |
+| **LOLO** (Unseen Load) | Pure Inv. (11) | **0.9912 / 0.9950** | **0.9962 / 1.0000** | **0.9962 / 0.9983** | **0.9975** |
+| **LOLO** (Unseen Load) | Full Inv. (15) | 0.9925 / 0.9946 | 0.9962 / 1.0000 | 0.9950 / 0.9980 | 0.9950 |
+| **LOGO** (Unseen Tower) | Raw (8) | 0.5050 / 0.5053 | 0.8412 / 0.8854 | 0.7050 / 0.9062 | 0.8425 |
+| **LOGO** (Unseen Tower) | **Pure Inv. (11)** | **0.6300 / 0.8248** | **0.7850 / 0.9974** | **0.9262 / 0.9942** | **0.9825** |
+| **LOGO** (Unseen Tower) | Full Inv. (15) | 0.6450 / 0.7545 | 0.8850 / 0.9968 | 0.7412 / 0.9233 | 0.4825 |
+| **4-Fold LOPO CV** | Raw (8) | 0.1588 / 0.0968 | 0.8950 / 0.9930 | 0.9900 / 0.9998 | 0.9900 |
+| **4-Fold LOPO CV** | **Pure Inv. (11)** | **0.9875 / 0.9937** | **0.9950 / 1.0000** | **0.9962 / 1.0000** | **0.9950** |
+| **4-Fold LOPO CV** | Full Inv. (15) | 0.9762 / 0.9905 | 0.9950 / 0.9999 | 0.9962 / 0.9998 | 0.9950 |
+
+: Mean cross-condition generalization performance across LOLO, LOGO, and 4-fold LOPO run-grouped splits (neutral $\tau = 0.5$, `seed=42`). {#tbl-robustness tbl-colwidths="[22,16,17,17,17,11]"}
+
+![Cross-condition generalization (mean Test ROC-AUC) across Leave-One-Load-Out, Leave-One-Geometry-Out, and 4-Fold LOPO CV comparing Raw (8), Pure Dimensionless Invariants (11), and Full Invariants (15).](outputs/cross_condition_robustness.png){#fig-robustness width="98%"}
+
+**Headline Robustness Takeaway:** Including the 4 load-scaled `delta_U*` columns (`Full Inv. (15)`) severely harms unseen-tower MLP generalization (**LOGO Recall drops to `48.25%`**, `Acc = 74.12%`, `AUC = 0.9233`) because absolute deflection differences differ by ~65% between the 17.0 m and 15.5 m poles. Restricting inputs to **`Pure Inv. (11)`** restores **LOGO MLP Recall to `98.25%` (`99.25%` Acc on Holdout `short`, `86.00%` Acc on Holdout `long`, mean `AUC = 0.9942`)** and achieves **`99.62%` mean LOPO accuracy (`AUC = 1.0000`)**.
+
+## Course Learning Objectives Synthesis (`ProjectA-Introduction.pdf` Slide 30)
+
+This section directly answers the five reflection questions posed in Slide 30 of `ProjectA-Introduction.pdf`.
+
+### What is training a supervised learning model mathematically?
+
+Given a labeled training set $\mathcal{D}_{\text{train}} = \{(x_i, y_i)\}_{i=1}^{N}$ with feature vectors $x_i \in \mathbb{R}^d$ and targets $y_i$ ($y_i \in \{0, 1\}$ for Task 1; $y_i \in \mathbb{R}$ for Task 3), training a supervised model $f_\theta : \mathbb{R}^d \to \hat{y}$ is the **Regularized Empirical Risk Minimization (ERM)** problem (@eq-erm):
+
+$$
+\hat{\theta} = \arg\min_{\theta \in \Theta} \; \underbrace{\frac{1}{N} \sum_{i=1}^{N} \mathcal{L}\bigl(f_\theta(x_i), y_i\bigr)}_{\text{Empirical Risk (Data Fidelity)}} + \underbrace{\lambda \, R(\theta)}_{\text{Regularization Penalty}}
+$$ {#eq-erm}
+
+- **Task 1 (Binary Classification — BCE):** $\mathcal{L}_{\text{BCE}}(p, y) = -\bigl[y\ln p + (1-y)\ln(1-p)\bigr]$ with $p = \sigma(z) = (1+e^{-z})^{-1}$ (equivalent to Maximum Likelihood Estimation under a Bernoulli likelihood).
+- **Task 3 (Continuous Regression — MSE):** $\mathcal{L}_{\text{MSE}}(\hat{y}, y) = (y - \hat{y})^2$ (equivalent to Gaussian MLE).
+- **Convex vs. Non-Convex Optimization:** For **Ridge Regression**, @eq-erm is strictly convex with a unique closed-form global optimum $\hat{w} = (X^T X + \alpha I)^{-1} X^T y$. **Logistic Regression** and **Linear/RBF SVMs** solve convex optimization problems with unique global minima. By contrast, a **Feed-Forward Neural Network (MLP)** composes affine maps and nonlinear ReLU activations, making @eq-erm **non-convex**; gradients $\nabla_\theta \mathcal{L}$ are computed recursively via the chain rule (**backpropagation**) and minimized iteratively using mini-batch **Adam** (adaptive first/second-moment stochastic gradient updates) with early stopping acting as implicit regularization.
+
+### What kind of preprocessing steps are required?
+
+1. **Physical Node Canonicalization:** Resolve inconsistent mesh node numbering and reversed column ordering via mechanical kinematics ($\max\lvert U_3\rvert/\max\lvert U_1\rvert$).
+2. **Temporal Masking & Zero-Crossing Stabilization:** Remove trivial $t = 0.0\text{ s}$ zero-displacement initial states and sign-clamp denominators ($10^{-4}\text{ m}$) around lateral zero-crossings ($t = 2.0, 4.0\text{ s}$).
+3. **Dimensionless Feature Engineering:** Transform raw deflections into load- and geometry-invariant ratios ($\kappa$, $\gamma$, $\tilde{\Delta U}$).
+4. **Strict Run-Grouped Partitioning & Train-Only Scaling:** Split strictly by simulation run (never by shuffled timesteps) and fit `StandardScaler` exclusively on `X_train` to prevent temporal and distributional data leakage.
+
+### How can we evaluate the performance of a trained model?
+
+- **Generalization Diagnostics:** Always separate training, validation, and held-out test partitions, resolve **underfitting first** (verify unregularized training loss drops cleanly), and track smoothed train/val loss curves to detect overfitting.
+- **Task-Aligned & Cost-Sensitive Metrics:** For Task 1 SHM, accuracy alone masks catastrophic False Negatives; combine **Confusion Matrices**, **Precision/Recall/$F_1$**, and threshold-independent **ROC-AUC**, then calibrate $\tau$ on validation data to enforce zero False Negatives. For Task 3, pair **MSE/RMSE** (in physical millimeters) and **$R^2$** against **parameter-free baselines** (persistence and linear extrapolation) and parity plots.
+- **Out-of-Distribution Stress Tests:** Supplement any single split with LOLO, LOGO, and LOPO cross-validation to expose geometry or load domain shifts.
+
+### Does feature engineering affect the results?
+
+Profoundly—and in ways that depend on model class and domain shift:
+
+- **Linear Classifiers:** Physics-informed dimensionless invariants (`Pure Inv. (11)`) transform `LogisticRegression` from random guessing (`50.0%` Acc, `0.097` LOPO AUC on raw channels) into a near-perfect detector (`96.0%` test Acc, `98.75%` LOPO Acc, `0.9937` LOPO AUC).
+- **Nonlinear MLPs:** Raw channels can appear competitive in-distribution (`100%` on a single mixed-geometry split) by learning $\operatorname{sign}(U_1 \cdot U_2)$, yet fail on unseen tower geometries (`70.5%` LOGO Acc). Pure dimensionless invariants lift unseen-tower MLP accuracy to **`92.62%` (`98.25%` recall, `0.9942` AUC)**—a +50 percentage-point recall gain over including load-scaled $\Delta U$ features.
+- **Unsupervised PCA (5 Components):** Degrades nonlinear detectors (`50–65%` Acc) by maximizing total $U_1$ loading variance while discarding low-variance out-of-plane damage signatures.
+
+### How do hyper-parameters affect the training and resulting performance?
+
+- **Model Capacity (`hidden_units`, `max_depth`):** Too little capacity (`(16,)`, `max_depth=2`) underfits validation BCE (`0.0368`, `0.2109`); excessive capacity (`(64, 32)`) memorizes the 4 training runs and worsens validation BCE (`0.0459`) and Task 3 test RMSE (`3.43 mm`).
+- **Learning Rate (`lr`) & Batch Size:** Too small (`lr = 3e-4`, `bs = 64`) stalls convergence within 300 epochs; optimal (`lr = 3e-3`, `bs = 16`) cuts Task 1 validation BCE to `0.0106` in 112 epochs; too large (`lr = 1e-2`) induces noisy oscillations and premature early stopping (epoch 33).
+- **Regularization (`l2_reg`, $C$, $\alpha$):** Controls the bias-variance trade-off. In Task 1, insufficient regularization (`l2 = 0`) overfits validation, while over-regularization (`l2 = 1e-2` or $C \le 0.1$) suppresses discriminative weights and raises BCE by >5×. In Task 3, minimal Ridge penalty ($\alpha = 10^{-6}$) preserves exact linear-elastic stiffness recovery (`0.611 mm`), whereas $\alpha \ge 0.1$ biases slopes and quadruples RMSE (`> 1.4–2.7 mm`).
+
+## Conclusions & Engineering Recommendations
+
+1. **Adopt Pure Dimensionless Invariants for Deployment:** For Level 1 global SHM across varying loads and tower heights, deploy the **11-feature pure dimensionless invariant set** (especially $\gamma_{\text{top}}$, $\gamma_{\text{arm}}$, $\tilde{\Delta U}$, and $\kappa$) paired with either a compact tuned `(32, 16)` **MLP** or **Random Forest**, achieving **100% test recall (0 FN)** on the primary split and **98.25% recall / 0.9942 ROC-AUC** even on completely unseen tower geometries.
+2. **Match Model Inductive Bias to Mechanics:** On linear-elastic top-node displacement prediction (Task 3), **Ridge Regression** ($\alpha = 10^{-6}$) delivers **`0.6108 mm` RMSE ($R^2 = 0.999871$)**—outperforming naive linear extrapolation (`1.0546 mm`), Random Forest (`1.4800 mm`), and tuned MLP (`2.6120 mm`)—while generalizing cleanly across tower geometries.
+3. **Hierarchical Level 1 → Level 2 SHM Architecture:** Two global displacement sensors are sufficient for real-time Level 1 screening and Task 3 displacement estimation, but mathematically cannot resolve Level 2 spatial defect localization ($\operatorname{rank}(C) \le 6 \ll N_{\text{dof}}$, plus zero spatial labels in the current dataset). Operational transmission poles should trigger targeted local strain-gauge, FBG, or modal accelerometer inspections following a Level 1 anomaly alert.

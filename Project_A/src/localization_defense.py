@@ -109,14 +109,17 @@ def audit_localization_observability(
         float(collisions_df["kappa_diff"].min()) if not collisions_df.empty else float("nan")
     )
 
-    justification = f"""### Task 2 (Level 2 SHM): Mathematical Proof of Ill-Posedness
+    justification = f"""### Task 2 (Level 2 SHM): Four-Part Defense of Unsolvability & Ill-Posedness
+
+0. **Dataset-Level Blocker — Absence of Ground-Truth Spatial Labels**:
+   Before physical observability is even invoked, the provided FEM dataset encodes **only binary global health labels** (`class_0_perfect_structure(healthy)` vs. `class_1_imperfect_structure(damaged)`) with a single damaged simulation per `(geometry, load)` combination. No defect coordinates, member IDs, or elevation zone targets exist anywhere in the dataset or filenames; consequently, supervised Level 2 spatial classification or regression cannot be trained or evaluated on the provided data.
 
 1. **Rank-Deficient Observation Operator**:
-   Let $u(t) \\in \\mathbb{{R}}^{{N_{{\\text{{dof}}}}}}$ denote the full 3D lattice space-truss nodal displacement vector ($N_{{\\text{{dof}}}} \\gg {measured_dofs}$). The two-node sensor configuration (pinnacle and cross-arm) defines a linear measurement operator $C \\in \\mathbb{{R}}^{{{measured_dofs} \\times N_{{\\text{{dof}}}}}}$ such that $y(t) = C u(t) \\in \\mathbb{{R}}^{{{measured_dofs}}}$. Therefore:
+   Even if spatial defect labels were supplied, let $u(t) \\in \\mathbb{{R}}^{{N_{{\\text{{dof}}}}}}$ denote the full 3D lattice space-truss nodal displacement vector ($N_{{\\text{{dof}}}} \\gg {measured_dofs}$). The two-node sensor configuration (pinnacle and cross-arm) defines a linear measurement operator $C \\in \\mathbb{{R}}^{{{measured_dofs} \\times N_{{\\text{{dof}}}}}}$ such that $y(t) = C u(t) \\in \\mathbb{{R}}^{{{measured_dofs}}}$. Therefore:
    $$\\operatorname{{rank}}(C) \\le {rank_bound} \\ll N_{{\\text{{dof}}}}, \\qquad \\dim(\\ker(C)) \\ge N_{{\\text{{dof}}}} - {rank_bound}.$$
 
 2. **Non-Uniqueness of Stiffness Perturbations (Inverse Problem Indeterminacy)**:
-   Under a structural damage perturbation $\\Delta K = \\sum_{{e=1}}^{{M}} \\delta_e K_e$ across $M$ truss members, quasi-static equilibrium satisfies $(K_0 - \\Delta K) u = f$. Because only $C K(\\delta)^{{-1}} f$ is observed in $\\mathbb{{R}}^{{{measured_dofs}}}$, mapping $M \\gg {rank_bound}$ unknown element damage parameters $\\delta \\in \\mathbb{{R}}^M$ from at most {rank_bound} spatial components is strictly underdetermined. Distinct member fractures at different elevations or opposing truss faces can induce identical macro-compliance changes at the two measured nodes (minimum observed cross-class compliance separation $\\Delta \\kappa = {min_cross_class_dkappa:.6f}$).
+   Under a structural damage perturbation $\\Delta K = \\sum_{{e=1}}^{{M}} \\delta_e K_e$ across $M$ truss members, quasi-static equilibrium satisfies $(K_0 - \\Delta K) u = f$. Because only $C K(\\delta)^{{-1}} f$ is observed in $\\mathbb{{R}}^{{{measured_dofs}}}$, mapping $M \\gg {rank_bound}$ unknown element damage parameters $\\delta \\in \\mathbb{{R}}^M$ from at most {rank_bound} spatial components has Jacobian rank at most {rank_bound} and nullspace dimension $\\ge M - {rank_bound}$. Distinct member fractures at different elevations or opposing truss faces can induce identical macro-compliance changes at the two measured nodes. Empirically, even scalar global compliance overlaps across load states (minimum cross-class cross-load separation $\\Delta \\kappa = {min_cross_class_dkappa:.6f}$ between `c0_short_2MN` and `c1_short_1MN`), confirming that a single global compliance descriptor cannot uniquely invert structural state across operating loads.
 
 3. **Absence of Spatial Strain Gradients**:
    Localizing damage to an elevation tier or truss quadrant requires spatial derivatives $\\nabla u$ (strain fields) or higher-order vibration mode shapes $\\phi_r(x)$ across distributed coordinates. With only two global measurement points, $\\nabla u$ along the tower body is unobserved, making Level 2 spatial localization mathematically non-identifiable without denser local instrumentation.

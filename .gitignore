@@ -1,0 +1,23 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS & filesystem metadata artifacts
+.DS_Store
+Thumbs.db
+*:Zone.Identifier
+
+# Quarto / Typst build caches
+.quarto/
+*_files/
+
+# Archives & backups
+archive/
+*.zip

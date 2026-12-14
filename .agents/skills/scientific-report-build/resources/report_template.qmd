@@ -1,0 +1,54 @@
+---
+title: "<Project Title> — Technical Report"
+subtitle: "Computational Intelligence in Engineering (RWTH Aachen University)"
+author: "<Author Name>"
+date: today
+format:
+  typst:
+    section-numbering: 1.1.a
+    columns: 1
+    papersize: a4
+    margin:
+      x: 1.25in
+      y: 1.25in
+    fontsize: 11pt
+    mainfont: "DejaVu Serif"  # Verify available system fonts via `quarto typst fonts`
+---
+
+## Executive Summary
+
+Summarize the engineering problem, physical/data setup, benchmarked models, and headline quantitative results.
+
+## Problem Formulation & Governing Equations
+
+State governing physical equations and objective functions with numbered display math:
+
+$$
+M \ddot{u}(t) + C \dot{u}(t) + K u(t) = F(t)
+$$ {#eq-dynamics}
+
+Reference @eq-dynamics in prose.
+
+## Methodology & Experimental Protocol
+
+Document preprocessing, feature engineering, leak-free partitioning, and training diagnostics (underfitting resolved before overfitting).
+
+| Model | Metric A | Metric B | Notes |
+| :--- | :---: | :---: | :--- |
+| Baseline | `0.000` | `0.000` | Use `\lvert x \rvert` inside table math |
+
+: Summary of benchmark results. {#tbl-benchmarks}
+
+## Results & Discussion
+
+Embed pre-generated figures (keep simulation/training decoupled from report rendering):
+
+```markdown
+![Diagnostic plot caption.](outputs/figure_name.png){#fig-diagnostic width="85%"}
+```
+
+Discuss @tbl-benchmarks and any physical observability limitations or engineering risk trade-offs.
+
+## Conclusion
+
+State concrete engineering takeaways and recommended next steps.

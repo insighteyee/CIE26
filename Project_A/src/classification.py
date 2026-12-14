@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
+import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -19,9 +20,13 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve,
 )
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-from .partitioning import DatasetSplits
+from .ingestion import SimulationRun
+from .partitioning import DatasetSplits, make_cross_condition_splits
+from .preprocessing import build_feature_matrix, build_raw_feature_matrix
 
 
 @dataclass(frozen=True)
@@ -217,55 +222,112 @@ class NumpyMLPClassifier:
         return np.column_stack([1.0 - p1, p1])
 
 
-def train_classical_classifiers(splits: DatasetSplits, random_state: int = 42) -> dict[str, Any]:
-    """Train and validation-tune classical baselines for global anomaly detection."""
+def _build_calibration_cv(splits: DatasetSplits) -> Any:
+    """Build run-grouped internal CV folds for Platt scaling to prevent temporal leakage."""
+    if splits.train_row_run_ids is not None:
+        unique_runs = np.unique(splits.train_row_run_ids)
+        n_splits = min(2, len(unique_runs))
+        if n_splits >= 2:
+            sgkf = StratifiedGroupKFold(n_splits=n_splits)
+            folds = list(sgkf.split(splits.X_train, splits.y_train, splits.train_row_run_ids))
+            if all(len(np.unique(splits.y_train[tr])) == 2 and len(np.unique(splits.y_train[va])) == 2 for tr, va in folds):
+                return folds
+    return 3
+
+
+def sweep_classical_classifiers(
+    splits: DatasetSplits,
+    random_state: int = 42,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], pd.DataFrame]:
+    """Train, validation-tune, and log hyperparameter sweeps for classical anomaly classifiers."""
     models: dict[str, Any] = {}
+    best_params: dict[str, dict[str, Any]] = {}
+    sweep_rows: list[dict[str, Any]] = []
+    cal_cv = _build_calibration_cv(splits)
 
     # 1. Logistic Regression (tuned on validation log-loss)
-    best_lr, best_lr_loss = None, float("inf")
+    best_lr, best_lr_loss, best_lr_c = None, float("inf"), 1.0
     for c_val in (0.01, 0.1, 1.0, 10.0, 100.0):
         clf = LogisticRegression(C=c_val, max_iter=2000, random_state=random_state)
         clf.fit(splits.X_train, splits.y_train)
         val_prob = clf.predict_proba(splits.X_val)[:, 1]
         loss = float(log_loss(splits.y_val, val_prob, labels=[0, 1]))
+        val_auc = float(roc_auc_score(splits.y_val, val_prob))
+        sweep_rows.append(
+            {
+                "model": "LogisticRegression",
+                "param_name": "C",
+                "param_value": str(c_val),
+                "val_loss": loss,
+                "val_auc": val_auc,
+            }
+        )
         if loss < best_lr_loss:
             best_lr_loss = loss
             best_lr = clf
+            best_lr_c = c_val
     models["LogisticRegression"] = best_lr
+    best_params["LogisticRegression"] = {"C": best_lr_c, "val_log_loss": round(best_lr_loss, 6)}
 
-    # 2. Linear SVM
-    best_lsvm, best_lsvm_loss = None, float("inf")
-    for c_val in (0.1, 1.0, 10.0):
+    # 2. Linear SVM (run-grouped Platt calibration)
+    best_lsvm, best_lsvm_loss, best_lsvm_c = None, float("inf"), 1.0
+    for c_val in (0.01, 0.1, 1.0, 10.0, 100.0):
         clf = CalibratedClassifierCV(
             SVC(kernel="linear", C=c_val, random_state=random_state),
+            cv=cal_cv,
             ensemble=False,
         )
         clf.fit(splits.X_train, splits.y_train)
         val_prob = clf.predict_proba(splits.X_val)[:, 1]
         loss = float(log_loss(splits.y_val, val_prob, labels=[0, 1]))
+        val_auc = float(roc_auc_score(splits.y_val, val_prob))
+        sweep_rows.append(
+            {
+                "model": "SVM_Linear",
+                "param_name": "C",
+                "param_value": str(c_val),
+                "val_loss": loss,
+                "val_auc": val_auc,
+            }
+        )
         if loss < best_lsvm_loss:
             best_lsvm_loss = loss
             best_lsvm = clf
+            best_lsvm_c = c_val
     models["SVM_Linear"] = best_lsvm
+    best_params["SVM_Linear"] = {"C": best_lsvm_c, "cal_cv": "StratifiedGroupKFold(2)", "val_log_loss": round(best_lsvm_loss, 6)}
 
-    # 3. RBF SVM
-    best_rsvm, best_rsvm_loss = None, float("inf")
-    for c_val in (0.1, 1.0, 10.0):
+    # 3. RBF SVM (run-grouped Platt calibration)
+    best_rsvm, best_rsvm_loss, best_rsvm_c = None, float("inf"), 1.0
+    for c_val in (0.01, 0.1, 1.0, 10.0, 100.0):
         clf = CalibratedClassifierCV(
             SVC(kernel="rbf", C=c_val, gamma="scale", random_state=random_state),
+            cv=cal_cv,
             ensemble=False,
         )
         clf.fit(splits.X_train, splits.y_train)
         val_prob = clf.predict_proba(splits.X_val)[:, 1]
         loss = float(log_loss(splits.y_val, val_prob, labels=[0, 1]))
+        val_auc = float(roc_auc_score(splits.y_val, val_prob))
+        sweep_rows.append(
+            {
+                "model": "SVM_RBF",
+                "param_name": "C",
+                "param_value": str(c_val),
+                "val_loss": loss,
+                "val_auc": val_auc,
+            }
+        )
         if loss < best_rsvm_loss:
             best_rsvm_loss = loss
             best_rsvm = clf
+            best_rsvm_c = c_val
     models["SVM_RBF"] = best_rsvm
+    best_params["SVM_RBF"] = {"C": best_rsvm_c, "gamma": "scale", "cal_cv": "StratifiedGroupKFold(2)", "val_log_loss": round(best_rsvm_loss, 6)}
 
     # 4. Random Forest
-    best_rf, best_rf_loss = None, float("inf")
-    for depth in (3, 6, None):
+    best_rf, best_rf_loss, best_rf_depth = None, float("inf"), None
+    for depth in (2, 3, 5, 6, 10, None):
         clf = RandomForestClassifier(
             n_estimators=200,
             max_depth=depth,
@@ -274,11 +336,29 @@ def train_classical_classifiers(splits: DatasetSplits, random_state: int = 42) -
         clf.fit(splits.X_train, splits.y_train)
         val_prob = clf.predict_proba(splits.X_val)[:, 1]
         loss = float(log_loss(splits.y_val, val_prob, labels=[0, 1]))
+        val_auc = float(roc_auc_score(splits.y_val, val_prob))
+        sweep_rows.append(
+            {
+                "model": "RandomForest",
+                "param_name": "max_depth",
+                "param_value": "None" if depth is None else str(depth),
+                "val_loss": loss,
+                "val_auc": val_auc,
+            }
+        )
         if loss < best_rf_loss:
             best_rf_loss = loss
             best_rf = clf
+            best_rf_depth = depth
     models["RandomForest"] = best_rf
+    best_params["RandomForest"] = {"n_estimators": 200, "max_depth": best_rf_depth, "val_log_loss": round(best_rf_loss, 6)}
 
+    return models, best_params, pd.DataFrame(sweep_rows)
+
+
+def train_classical_classifiers(splits: DatasetSplits, random_state: int = 42) -> dict[str, Any]:
+    """Train and validation-tune classical baselines for global anomaly detection."""
+    models, _best_params, _sweep_df = sweep_classical_classifiers(splits, random_state=random_state)
     return models
 
 
@@ -404,3 +484,190 @@ def evaluate_classifier(
         fpr=fpr,
         tpr=tpr,
     )
+
+
+def tune_mlp_classifier(
+    splits: DatasetSplits,
+    max_epochs: int = 300,
+    patience: int = 20,
+    random_state: int = 42,
+) -> tuple[NumpyMLPClassifier, TrainingHistory, dict[str, Any], pd.DataFrame]:
+    """Perform structured hyperparameter tuning and sensitivity sweep for NumpyMLPClassifier."""
+    # Structured 1D sensitivity sweeps around baseline (32, 16), lr=1e-3, l2=1e-4, bs=16
+    configs: list[tuple[str, tuple[int, ...], float, float, int]] = [
+        ("arch_(16,)", (16,), 1e-3, 1e-4, 16),
+        ("arch_(32,16)", (32, 16), 1e-3, 1e-4, 16),
+        ("arch_(64,32)", (64, 32), 1e-3, 1e-4, 16),
+        ("lr_3e-4", (32, 16), 3e-4, 1e-4, 16),
+        ("lr_3e-3", (32, 16), 3e-3, 1e-4, 16),
+        ("lr_1e-2", (32, 16), 1e-2, 1e-4, 16),
+        ("l2_0", (32, 16), 1e-3, 0.0, 16),
+        ("l2_1e-3", (32, 16), 1e-3, 1e-3, 16),
+        ("l2_1e-2", (32, 16), 1e-3, 1e-2, 16),
+        ("bs_8", (32, 16), 1e-3, 1e-4, 8),
+        ("bs_32", (32, 16), 1e-3, 1e-4, 32),
+        ("bs_64", (32, 16), 1e-3, 1e-4, 64),
+    ]
+
+    rows: list[dict[str, Any]] = []
+    best_model: NumpyMLPClassifier | None = None
+    best_history: TrainingHistory | None = None
+    best_params: dict[str, Any] = {}
+    best_val_loss = float("inf")
+
+    for tag, units, lr, l2_reg, bs in configs:
+        # Unregularized capacity probe first (underfit-first check on baseline architecture)
+        mlp = NumpyMLPClassifier(
+            input_dim=splits.X_train.shape[1],
+            hidden_units=units,
+            l2_reg=l2_reg,
+            random_state=random_state,
+        )
+        hist = mlp.fit(
+            splits.X_train,
+            splits.y_train,
+            splits.X_val,
+            splits.y_val,
+            lr=lr,
+            batch_size=bs,
+            max_epochs=max_epochs,
+            patience=patience,
+            random_state=random_state,
+        )
+        min_tr = float(min(hist.train_loss))
+        min_va = float(min(hist.val_loss))
+        val_prob = mlp.predict_proba(splits.X_val)[:, 1]
+        val_auc = float(roc_auc_score(splits.y_val, val_prob))
+        tau = calibrate_recall_threshold(splits.y_val, val_prob, target_recall=1.0)
+        test_prob = mlp.predict_proba(splits.X_test)[:, 1]
+        test_m = evaluate_classifier(tag, splits.y_test, test_prob, threshold=tau)
+
+        rows.append(
+            {
+                "tag": tag,
+                "hidden_units": str(units),
+                "lr": lr,
+                "l2_reg": l2_reg,
+                "batch_size": bs,
+                "min_train_bce": round(min_tr, 6),
+                "min_val_bce": round(min_va, 6),
+                "stopped_epoch": hist.stopped_epoch,
+                "val_auc": round(val_auc, 6),
+                "test_acc": round(test_m.accuracy, 4),
+                "test_f1": round(test_m.f1_score, 4),
+                "test_fn": int(test_m.confusion_matrix[1, 0]),
+                "test_fp": int(test_m.confusion_matrix[0, 1]),
+            }
+        )
+
+        if min_va < best_val_loss:
+            best_val_loss = min_va
+            best_model = mlp
+            best_history = hist
+            best_params = {
+                "tag": tag,
+                "hidden_units": units,
+                "lr": lr,
+                "l2_reg": l2_reg,
+                "batch_size": bs,
+                "min_val_bce": round(min_va, 6),
+                "stopped_epoch": hist.stopped_epoch,
+            }
+
+    assert best_model is not None and best_history is not None
+    return best_model, best_history, best_params, pd.DataFrame(rows)
+
+
+def extract_rf_feature_importances(
+    rf_model: RandomForestClassifier,
+    feature_names: Sequence[str],
+) -> pd.DataFrame:
+    """Return sorted Random Forest Gini feature importances."""
+    df = pd.DataFrame(
+        {
+            "feature": list(feature_names),
+            "importance": np.asarray(rf_model.feature_importances_, dtype=np.float64),
+        }
+    )
+    return df.sort_values("importance", ascending=False).reset_index(drop=True)
+
+
+def diagnose_classification_errors(
+    model_name: str,
+    y_true: np.ndarray,
+    y_prob: np.ndarray,
+    threshold: float,
+    times: np.ndarray,
+    run_ids: Sequence[str],
+) -> dict[str, Any]:
+    """Identify exact timestamps and simulation runs of False Positives and False Negatives."""
+    y_t = np.asarray(y_true, dtype=np.int64)
+    y_p = (np.asarray(y_prob, dtype=np.float64) >= threshold).astype(np.int64)
+    rids = np.asarray(run_ids)
+    t_arr = np.asarray(times, dtype=np.float64)
+
+    fp_mask = (y_t == 0) & (y_p == 1)
+    fn_mask = (y_t == 1) & (y_p == 0)
+    return {
+        "model": model_name,
+        "threshold": round(float(threshold), 4),
+        "fp_count": int(fp_mask.sum()),
+        "fn_count": int(fn_mask.sum()),
+        "fp_times_s": [round(float(v), 2) for v in t_arr[fp_mask][:12]],
+        "fn_times_s": [round(float(v), 2) for v in t_arr[fn_mask][:12]],
+        "fp_runs": sorted(set(rids[fp_mask].tolist())),
+        "fn_runs": sorted(set(rids[fn_mask].tolist())),
+    }
+
+
+def evaluate_cross_condition_robustness(
+    runs: Sequence[SimulationRun],
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Evaluate LOLO, LOGO, and 4-fold LOPO run-grouped generalization across feature regimes."""
+    run_metadata = {r.run_id: (r.label, r.geometry_tag, r.load_mn) for r in runs}
+
+    X_raw_df, y_all, run_ids = build_raw_feature_matrix(runs)
+    X_pure_df, _, _ = build_feature_matrix(runs, pure_invariants_only=True)
+    X_full_df, _, _ = build_feature_matrix(runs, pure_invariants_only=False)
+
+    regimes: list[tuple[str, np.ndarray]] = [
+        ("Raw_8", X_raw_df.to_numpy(dtype=np.float64)),
+        ("Pure_Invariants_11", X_pure_df.to_numpy(dtype=np.float64)),
+        ("Full_Invariants_15", X_full_df.to_numpy(dtype=np.float64)),
+    ]
+    split_defs = make_cross_condition_splits(run_ids, run_metadata)
+
+    records: list[dict[str, Any]] = []
+    for split_name, tr_idx, te_idx in split_defs:
+        y_tr, y_te = y_all[tr_idx], y_all[te_idx]
+        for regime_name, X_mat in regimes:
+            sc = StandardScaler()
+            X_tr = sc.fit_transform(X_mat[tr_idx])
+            X_te = sc.transform(X_mat[te_idx])
+
+            # Classical models + compact MLP evaluated at default 0.5 threshold for unbiased cross-regime comparison
+            lr = LogisticRegression(C=10.0, max_iter=2000, random_state=random_state).fit(X_tr, y_tr)
+            rf = RandomForestClassifier(n_estimators=200, random_state=random_state).fit(X_tr, y_tr)
+            mlp = NumpyMLPClassifier(input_dim=X_tr.shape[1], hidden_units=(32, 16), l2_reg=1e-4, random_state=random_state)
+            mlp.fit(X_tr, y_tr, X_tr, y_tr, lr=1e-3, batch_size=16, max_epochs=200, patience=200, random_state=random_state)
+
+            for m_name, model in (("LogisticRegression", lr), ("RandomForest", rf), ("MLP", mlp)):
+                prob = model.predict_proba(X_te)[:, 1]
+                pred = (prob >= 0.5).astype(np.int64)
+                cm = confusion_matrix(y_te, pred, labels=[0, 1])
+                records.append(
+                    {
+                        "split": split_name,
+                        "group": split_name.split("_")[0],
+                        "regime": regime_name,
+                        "model": m_name,
+                        "accuracy": round(float(accuracy_score(y_te, pred)), 4),
+                        "recall": round(float(recall_score(y_te, pred, zero_division=0)), 4),
+                        "f1": round(float(f1_score(y_te, pred, zero_division=0)), 4),
+                        "roc_auc": round(float(roc_auc_score(y_te, prob)), 4),
+                        "fn": int(cm[1, 0]),
+                        "fp": int(cm[0, 1]),
+                    }
+                )
+    return pd.DataFrame(records)
